@@ -37,7 +37,9 @@ async function loadPeerDeps() {
       if (existsSync(pmPath)) {
         pixelmatch = (await import(pmPath)).default;
       }
-      break;
+      const wasmDir = join(root, "pdfjs-dist/wasm/");
+      const wasmUrl = existsSync(wasmDir) ? `file://${wasmDir}` : undefined;
+      return { pdfjs, canvas, pixelmatch, wasmUrl };
     }
   }
 
@@ -46,7 +48,7 @@ async function loadPeerDeps() {
       "Could not locate pdfjs-dist. Install devDependencies or set PDFJS_NODE_MODULES.",
     );
   }
-  return { pdfjs, canvas, pixelmatch };
+  return { pdfjs, canvas, pixelmatch, wasmUrl: undefined };
 }
 
 function collectPdfs(args) {
@@ -142,7 +144,7 @@ async function main() {
     process.exit(2);
   }
 
-  const { pdfjs, canvas, pixelmatch } = await loadPeerDeps();
+  const { pdfjs, canvas, pixelmatch, wasmUrl } = await loadPeerDeps();
   const entries = collectPdfs(inputs);
   const scale = dpi / 72;
 
@@ -164,6 +166,7 @@ async function main() {
       loadingTask = pdfjs.getDocument({
         data: new Uint8Array(bytes),
         password,
+        wasmUrl,
         verbosity: 0,
         useSystemFonts: false,
         disableFontFace: true,
