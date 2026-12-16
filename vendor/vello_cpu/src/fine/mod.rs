@@ -495,7 +495,10 @@ impl CoverageSpan<'_> {
         if start + columns > self.width {
             return None;
         }
-        Some(self.rows.map(|row| &self.data[row + start..row + start + columns]))
+        Some(
+            self.rows
+                .map(|row| &self.data[row + start..row + start + columns]),
+        )
     }
 
     /// The coverage of the four pixels of column `i`, top to bottom.

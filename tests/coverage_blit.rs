@@ -18,8 +18,8 @@ use hayro::vello_cpu::color::{AlphaColor, Srgb};
 use hayro::vello_cpu::kurbo::{Affine, Rect};
 use hayro::vello_cpu::peniko::{self, ImageAlphaType, ImageQuality, ImageSampler};
 use hayro::vello_cpu::{
-    Image, ImageSource, Mask, PixelMetadata, Pixmap, RasterizerSettings, RenderContext,
-    RenderMode, Resources, TargetInit, Tint, TintMode,
+    Image, ImageSource, Mask, PixelMetadata, Pixmap, RasterizerSettings, RenderContext, RenderMode,
+    Resources, TargetInit, Tint, TintMode,
 };
 use std::sync::Arc;
 
@@ -48,7 +48,13 @@ fn destinations() -> Vec<[u8; 4]> {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     for _ in 0..200 {
         let a = rng.next();
-        let channel = |rng: &mut Rng| if a == 0 { 0 } else { rng.next() % (a.saturating_add(1)).max(1) };
+        let channel = |rng: &mut Rng| {
+            if a == 0 {
+                0
+            } else {
+                rng.next() % (a.saturating_add(1)).max(1)
+            }
+        };
         let a = if a == 0 { 0 } else { a };
         rows.push([channel(&mut rng), channel(&mut rng), channel(&mut rng), a]);
     }
@@ -139,11 +145,9 @@ fn render(
     let (tw, th) = (MAP_WIDTH + 16, height + 8);
     let mut ctx = RenderContext::new(tw, th);
     let image = match source {
-        Source::Coverage => ImageSource::Coverage(Mask::from_parts(
-            coverage.to_vec(),
-            MAP_WIDTH,
-            height,
-        )),
+        Source::Coverage => {
+            ImageSource::Coverage(Mask::from_parts(coverage.to_vec(), MAP_WIDTH, height))
+        }
         Source::Pixmap => {
             let mut data = vec![0_u8; coverage.len() * 4];
             for (i, &a) in coverage.iter().enumerate() {
@@ -212,9 +216,26 @@ fn check(coverage: &[u8], height: u16, colors: &[AlphaColor<Srgb>], modes: &[Ren
         for case in cases(f64::from(height)) {
             for &tint in &tints {
                 for alpha in [1.0, 0.6] {
-                    let old = render(coverage, height, &dest, Source::Pixmap, &case, tint, alpha, mode);
-                    let new =
-                        render(coverage, height, &dest, Source::Coverage, &case, tint, alpha, mode);
+                    let old = render(
+                        coverage,
+                        height,
+                        &dest,
+                        Source::Pixmap,
+                        &case,
+                        tint,
+                        alpha,
+                        mode,
+                    );
+                    let new = render(
+                        coverage,
+                        height,
+                        &dest,
+                        Source::Coverage,
+                        &case,
+                        tint,
+                        alpha,
+                        mode,
+                    );
                     if old != new {
                         let i = old.iter().zip(&new).position(|(a, b)| a != b).unwrap();
                         let (px, c) = (i / 4, i % 4);
@@ -241,9 +262,7 @@ fn check(coverage: &[u8], height: u16, colors: &[AlphaColor<Srgb>], modes: &[Ren
 #[test]
 fn coverage_blit_matches_pixmap_path_for_every_coverage_and_destination() {
     let height = destinations().len() as u16;
-    let coverage: Vec<u8> = (0..usize::from(height))
-        .flat_map(|_| 0..=255_u8)
-        .collect();
+    let coverage: Vec<u8> = (0..usize::from(height)).flat_map(|_| 0..=255_u8).collect();
     let compared = check(&coverage, height, &colors(), &[RenderMode::OptimizeSpeed]);
     assert!(compared > 0);
 }

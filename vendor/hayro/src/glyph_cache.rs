@@ -1,9 +1,9 @@
 use crate::Renderer;
 use ab_glyph_rasterizer::{Rasterizer, point};
+use hayro_interpret::font::OutlineGlyph;
 use hayro_interpret::{BlendMode, DrawProps};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
 use rustc_hash::FxHashMap;
-use hayro_interpret::font::OutlineGlyph;
 use std::rc::Rc;
 use std::sync::Arc;
 use vello_cpu::color::palette::css::BLACK;
@@ -34,7 +34,7 @@ pub(crate) struct CachedGlyph {
 /// A cached glyph at its position on the target.
 pub(crate) struct PlacedGlyph {
     cached: Arc<CachedGlyph>,
-    /// The position of the top left corner of the glyph's pixmap on the target.
+    /// The position of the top left corner of the glyph's bitmap on the target.
     pub(crate) x: i32,
     pub(crate) y: i32,
 }
@@ -430,7 +430,7 @@ impl Renderer<'_> {
     }
 }
 
-/// Copy the pixmap of `glyph` into `data`, a bitmap of `stride` bytes per row whose top left
+/// Copy the coverage of `glyph` into `data`, a bitmap of `stride` bytes per row whose top left
 /// pixel is at `origin`, unless a non-transparent pixel of the glyph is on a non-transparent pixel
 /// of `data`, in which case `false` is returned and `data` is unchanged. Glyphs placed so far
 /// end at or before `right` (they may extend beyond it in height only).

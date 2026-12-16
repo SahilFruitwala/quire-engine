@@ -207,7 +207,8 @@ impl<S: Simd> FineKernel<S> for U8Kernel {
                 ];
                 let mut values = [0_u8; 64];
                 for (q, quad) in quads.into_iter().enumerate() {
-                    quad.to_bytes().store_slice(&mut values[q * 16..q * 16 + 16]);
+                    quad.to_bytes()
+                        .store_slice(&mut values[q * 16..q * 16 + 16]);
                 }
                 for (c, chunk) in group.as_chunks_mut::<32>().0.iter_mut().enumerate() {
                     let v = u64::from_ne_bytes(values[c * 8..c * 8 + 8].try_into().unwrap());
@@ -217,11 +218,7 @@ impl<S: Simd> FineKernel<S> for U8Kernel {
             done = groups.len() * 8;
         }
 
-        let rest: &mut [u8] = if done == 0 {
-            dest
-        } else {
-            tail
-        };
+        let rest: &mut [u8] = if done == 0 { dest } else { tail };
         for (c, chunk) in rest.as_chunks_mut::<32>().0.iter_mut().enumerate() {
             let i = done + c;
             let [a0, a1, a2, a3] = coverage.column(2 * i);
