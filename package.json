@@ -4,10 +4,44 @@
   "type": "module",
   "description": "Minimal hayro-backed PDF rendering and text extraction WASM engine for Quire",
   "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SahilFruitwala/quire-engine.git"
+  },
+  "homepage": "https://github.com/SahilFruitwala/quire-engine#readme",
+  "bugs": {
+    "url": "https://github.com/SahilFruitwala/quire-engine/issues"
+  },
+  "keywords": [
+    "pdf",
+    "wasm",
+    "webassembly",
+    "rust",
+    "pdf-render",
+    "pdf-editor",
+    "redaction",
+    "hayro"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "pkg/index.js",
+    "pkg/index.d.ts",
+    "pkg/node.js",
+    "pkg/worker.js",
+    "pkg/worker-client.js",
+    "pkg/worker-client.d.ts",
+    "pkg/quire_engine.js",
+    "pkg/quire_engine_bg.wasm",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
   "exports": {
     ".": {
-      "node": "./pkg/node.js",
       "types": "./pkg/index.d.ts",
+      "node": "./pkg/node.js",
       "default": "./pkg/index.js"
     },
     "./worker": "./pkg/worker.js",

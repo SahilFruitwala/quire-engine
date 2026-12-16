@@ -1,0 +1,288 @@
+# quire-engine
+
+A PDF render, text and editing engine for [Quire](https://github.com/SahilFruitwala/quire), built on [`hayro`](https://github.com/LaurenzV/hayro) 0.10 and compiled to WebAssembly. It opens PDFs (including encrypted ones), renders pages to RGBA pixels, extracts and searches positioned text, and produces edited PDFs: merge/split/rotate/crop, stamps, annotations, form filling, true redaction, attachments, page labels, AES-128 encryption and lossy image optimization. It is pure Rust with no native dependencies, so the same code runs in Node, browsers, Web Workers and as a normal Rust crate.
+
+Page indices are always 0-based. Coordinates are in PDF points (1 pt = 1/72 in) in the upright page frame with a top-left origin (Y grows downward). Editing methods never mutate the open document; they return the bytes of a new PDF.
+
+## Install and build
+
+Prerequisites:
+
+- Rust stable (1.92 or newer) with the `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`
+- `wasm-bindgen-cli` at exactly 0.2.130: `cargo install wasm-bindgen-cli --version 0.2.130 --locked`
+- Node.js 22 or newer
+- Optional: `wasm-opt` (Binaryen) on `PATH`; `scripts/build-wasm.sh` runs it when present to shrink the binary
+
+```sh
+npm run build:wasm
+```
+
+This builds the `wasm-release` Cargo profile, runs `wasm-bindgen --target web`, and copies `js/*.js` and `js/*.d.ts` next to the generated glue. Everything lands in `pkg/` (git-ignored): `quire_engine_bg.wasm`, `quire_engine.js`, `index.js`, `node.js`, `worker.js`, `worker-client.js` and the `.d.ts` files. `package.json` exports point into `pkg/`, so run the build before packing or testing.
+
+## Quick start
+
+### Node
+
+The `node` export initializes the WASM module synchronously on import, so `init()` is not needed.
+
+```js
+import { readFileSync, writeFileSync } from "node:fs";
+import { open } from "quire-engine";
+
+const doc = open(readFileSync("input.pdf"), { password: "optional" });
+try {
+  console.log(doc.pageCount, doc.pageSize(0));
+
+  const { width, height, data } = doc.render(0, 150); // straight RGBA8, width*height*4 bytes
+  const items = doc.text(0);                          // [{ str, x, y, w, h }, ...]
+  const hits = doc.search("invoice");                 // [{ page, str, x, y, w, h }, ...]
+
+  const stamped = doc.stampText(0, { text: "DRAFT", x: 72, y: 72, size: 48, opacity: 0.3, rotation: 45 });
+  writeFileSync("out.pdf", stamped);
+} finally {
+  doc.free(); // release WASM memory (EngineDocument also implements Symbol.dispose)
+}
+```
+
+### Browser
+
+Initialize once before opening documents. `init()` accepts a URL, `Response`, `BufferSource` or `WebAssembly.Module`; with no argument it fetches `quire_engine_bg.wasm` next to the module.
+
+```js
+import { init, open } from "quire-engine";
+
+await init();
+const bytes = new Uint8Array(await file.arrayBuffer());
+const doc = open(bytes);
+const page = doc.render(0, 96);
+ctx.putImageData(new ImageData(new Uint8ClampedArray(page.data), page.width, page.height), 0, 0);
+```
+
+### Web Worker
+
+`quire-engine/worker` is the worker script and `quire-engine/worker-client` is a promise-based client that forwards every call to it. Binary results are transferred, not copied.
+
+```js
+import { EngineWorkerClient } from "quire-engine/worker-client";
+
+const client = new EngineWorkerClient();         // or new EngineWorkerClient(workerUrl)
+const doc = await client.open(bytes, { password: "optional" });
+const page = await doc.render(0, 150);
+const pdf = await doc.redact([{ page: 0, rects: [[72, 100, 200, 20]] }]);
+await doc.free();
+client.terminate();
+```
+
+The default worker URL is `./worker.js` relative to `worker-client.js`. When a bundler does not preserve that layout, pass your own URL.
+
+## API reference
+
+Types live in `js/index.d.ts` (shipped as `pkg/index.d.ts`). In the worker client, every document method has the same signature but returns a `Promise`. `SaveOptions` is `{ compress?: boolean }` (lossless Flate compression of unfiltered streams plus unreachable-object cleanup); every editing method accepts it as its last argument.
+
+### Module functions
+
+| Function | Notes |
+| --- | --- |
+| `init(input?)` | Load the WASM module (browser/bundler). No-op on Node. Safe to call repeatedly. |
+| `open(data, { password? })` | Returns an `EngineDocument`. Accepts `Uint8Array` or `ArrayBuffer`. |
+| `merge(inputs, options?)` | Each input is bytes or `{ data, password?, pages? }` (0-based page selection and order). Merging, splitting, extracting and reordering all use this path. |
+| `createBlank(width?, height?)` | A one-page blank PDF. |
+
+### Reading
+
+| Method | Returns |
+| --- | --- |
+| `pageCount` | Number of pages. |
+| `pageSize(page)` | `{ width, height }` in points, upright (accounts for `/CropBox`, `/Rotate`, `/UserUnit`). |
+| `render(page, dpi = 150)` | `{ width, height, data }`, unpremultiplied RGBA8 on a white background. Output is capped at 16384 px per axis. |
+| `text(page)` | `TextItem[]`: `{ str, x, y, w, h }`. |
+| `search(query, { caseSensitive? })` | `SearchMatch[]` across the whole document (`TextItem` plus `page`). |
+| `metadata()` | `{ title, author, subject, keywords, creator, producer }` (each `string \| null`). |
+| `outline()` | `OutlineItem[]`: `{ title, page \| null, children }`. |
+| `formFields()` | `FormField[]`: `{ name, kind, value, page, rect, readOnly }`. |
+| `annotations(page)` | `AnnotationInfo[]`: `{ kind, rect, contents, uri, destPage }`. |
+| `pageLabels()` / `pageLabel(page)` | Label ranges / the display label of one page. |
+| `attachments()` / `attachmentBytes(name)` | Embedded files (`{ name, filename, description, mime, size }`) / raw bytes. |
+| `signatures()` | `SignatureInfo[]` (inspection only, see Signatures). |
+
+### Page operations
+
+All return new PDF bytes (`Uint8Array`).
+
+| Method | Notes |
+| --- | --- |
+| `extractPages(pages, options?)` | Keeps the listed pages, in that order. |
+| `reorderPages(order, options?)` | Alias of `extractPages`. |
+| `deletePages(pages, options?)` | Removes the listed pages. |
+| `rotatePages([{ page, degrees }], options?)` | Multiples of 90. |
+| `cropPage(page, [x, y, w, h], options?)` | Upright top-left rectangle in points. |
+| `insertBlankPage(at, width, height, options?)` | `at` in `0..=pageCount`. |
+
+### Metadata, outlines and page labels
+
+| Method | Notes |
+| --- | --- |
+| `setMetadata(partialMetadata, options?)` | Updates `/Info`. |
+| `setOutline(items, options?)` | Replaces the bookmark tree with `OutlineItem[]`. |
+| `setPageLabels(ranges, options?)` | `{ page, style?: "D" \| "R" \| "r" \| "A" \| "a" \| "", prefix?, start? }[]`. |
+
+### Stamps and watermarks
+
+- `stampText(page, { text, x, y, size = 12, color = [0,0,0], opacity = 1, rotation = 0, font? }, options?)`. Use `opacity` and `rotation` for watermarks.
+- `stampImage(page, { bytes, x, y, w, h }, options?)` places a JPEG or PNG.
+
+### Annotations
+
+`addAnnotation(page, annot, options?)` where `annot.kind` is one of:
+
+| Kind | Fields |
+| --- | --- |
+| `highlight`, `underline`, `strikeout` | `rect`, `color?`, `contents?` |
+| `note` | `x`, `y`, `contents`, `color?` |
+| `square` (or `rect`) | `rect`, `color?`, `borderWidth?` |
+| `freetext` | `rect`, `text`, `fontSize?`, `color?`, `font?` |
+| `ink` | `strokes: [x, y][][]`, `color?`, `width?` |
+
+`deleteAnnotation(page, annotIndex, options?)` removes the annotation at that index of `annotations(page)`. Colors are RGB in `0..1`.
+
+### Forms
+
+`fillForm(values, { flatten?, compress?, font? })` sets fields from a `Record<string, string>`. With `flatten: true`, appearances are baked into page content and the interactive form is removed. `font` embeds a TrueType font for regenerated text-field appearances. Field discovery is `formFields()`.
+
+### Redaction
+
+`redact([{ page, rects }], { color = [0,0,0], compress?, images = true, vectors = true })`
+
+Rectangles are `[x, y, w, h]` in upright page points. Text-showing operations whose glyphs intersect a box are stripped from the content stream (not just covered), then opaque boxes are painted.
+
+- `images`: blank the covered samples of raster images; undecodable images are dropped.
+- `vectors`: remove painted vector paths and shadings that intersect a rectangle.
+
+### Attachments
+
+`addAttachment(name, data, { mime?, description?, compress? })` adds or replaces an embedded file; `removeAttachment(name, options?)` removes one. Both return new PDF bytes.
+
+### Signatures
+
+`signatures()` lists `/FT /Sig` fields: `{ fieldName, signed, filter, subFilter, signerName, reason, location, signingTime, byteRange, coversWholeDocument, contentsLen }`. This is inspection only. Signatures are neither verified nor created.
+
+### Encryption
+
+`encrypt({ userPassword?, ownerPassword?, permissions?: { print?, modify?, copy?, annotate? } }, options?)` saves the document encrypted with the Standard Security Handler V=4/R=4 (AES-128-CBC). Every permission defaults to `true`. An empty `ownerPassword` falls back to the user password; an empty `userPassword` gives permissions-only encryption. Opening an encrypted file takes `open(data, { password })` (user or owner password).
+
+### Saving and optimization
+
+`save(options?)` rewrites the document cleanly. Pass `images` for lossy image recompression:
+
+```js
+doc.save({
+  compress: true,
+  images: {
+    quality: 75,      // JPEG quality 1-100 (the ceiling when minSsim is set); default 75
+    maxDpi: 150,      // downsample images placed above this dpi; default 150, 0/null keeps pixel sizes
+    grayscale: false, // convert colour images to DeviceGray
+    bilevel: 300,     // store two-tone scans as 1-bit Flate at <= this dpi (needs >= 200 dpi placed)
+    minSsim: 955,     // pick the lowest quality whose mean 8x8 luma SSIM >= 0.955 (thousandths)
+    minQuality: 30,   // lowest quality the minSsim search may choose; default 30
+  },
+});
+```
+
+An image is only replaced when the result is smaller.
+
+`saveToTarget({ target, grayscale? })` finds the gentlest settings whose output is at most `target` bytes: lossless compress first, then a 5-step lossy ladder (using at most four saves). It returns `{ bytes, step, fits }`, where `step` is `null` for lossless or the 1-based ladder step (1 is gentlest, 5 strongest). When nothing fits, the smallest result is returned with `fits: false`. `grayscale: true` converts colours in every try and skips the lossless step.
+
+### Unicode fonts
+
+`stampText`, `freetext` annotations and `fillForm` accept `font` (`Uint8Array` or `ArrayBuffer`). The font is embedded as a subset so text can contain any character the font covers; missing characters render as `.notdef`.
+
+- TrueType with `glyf` outlines only (`.ttf`, or the first face of a `.ttc`). OpenType/CFF fonts are rejected with `invalid-font`.
+- No text shaping: no ligatures, kerning or RTL/bidi reordering.
+
+Without `font`, stamps use Helvetica.
+
+### Errors
+
+Failures throw `QuireEngineError` with a stable `code` (also set on errors coming back from the worker client).
+
+| Code | Meaning |
+| --- | --- |
+| `password` | Missing or incorrect password for an encrypted PDF. |
+| `encrypted` | Unsupported or invalid encryption handler. |
+| `invalid-pdf` | The bytes could not be parsed as a PDF. |
+| `page-out-of-range` | A page index is outside `0..pageCount`. |
+| `invalid-argument` | A parameter is invalid (for example `dpi <= 0`, an oversized render, opacity outside `0..1`). |
+| `invalid-font` | The supplied font is not a usable TrueType (`glyf`) font. |
+| `freed` | The document was already freed. |
+| `not-initialized` | `open`/`merge` was called before `await init()`. |
+| `internal` | Anything else. |
+
+## Rust usage
+
+The crate is `quire-engine` (`cdylib` and `rlib`). `Document` mirrors the JS API with 0-based pages and `SaveOptions { compress }`.
+
+```rust
+use quire_engine::{Document, EngineError, SaveOptions};
+
+fn main() -> Result<(), EngineError> {
+    let bytes = std::fs::read("input.pdf").expect("read input");
+    let doc = Document::open(bytes, None)?; // Some("password") for encrypted files
+
+    println!("{} pages, first is {:?}", doc.page_count(), doc.page_size(0)?);
+    let page = doc.render(0, 150.0)?; // RenderedPage { width, height, rgba }
+    let text = doc.text(0)?;
+    let hits = doc.search("invoice", false)?;
+    println!("{}x{} px, {} text runs, {} hits", page.width, page.height, text.len(), hits.len());
+
+    // Truly redact a rectangle [x, y, w, h] on page 0 (black box).
+    let redacted = doc.redact(
+        &[(0, vec![[72.0, 100.0, 200.0, 20.0]])],
+        [0.0, 0.0, 0.0],
+        SaveOptions { compress: true },
+    )?;
+    std::fs::write("redacted.pdf", redacted).expect("write output");
+    Ok(())
+}
+```
+
+Other methods follow the same shape: `save`, `save_with_images`, `save_to_target`, `encrypt`, `Document::merge`, `rotate_pages`, `crop_page`, `insert_blank_page`, `set_metadata`, `set_outline`, `form_fields`, `fill_form`, `fill_form_with_font`, `annotations`, `add_annotations`, `add_annotations_with_font`, `delete_annotation`, `stamp_text`, `stamp_text_with_font`, `stamp_image`, `redact`, `redact_with`, `page_labels`, `page_label`, `set_page_labels`, `attachments`, `attachment_bytes`, `add_attachment`, `remove_attachment`, `signatures`. Errors are `EngineError` values; `EngineError::code()` returns the same stable strings as the table above. The WASM bindings are compiled only for `wasm32` targets.
+
+## Testing
+
+```sh
+cargo test          # Rust unit and integration tests
+npm test            # Node + Worker E2E against the built pkg/ (run npm run build:wasm first)
+npm run test:evals  # corpus evaluations (see below)
+```
+
+`npm test` runs `test/engine.test.mjs` and `test/worker.test.mjs`. One font test is skipped unless `/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf` exists.
+
+`npm run test:evals` runs `node test/quire-evals.mjs --tier ab|c [--offset N] [--limit N] [--only substr] [--dpi N] [--max-pages N]` (defaults: `--tier ab`, `--dpi 72`, `--max-pages 2`). It exercises the built `pkg/node.js` and has these requirements:
+
+- The sibling Quire repository checked out at `../quire` (relative to this repo), with its corpus at `../quire/tests/corpus` (`exclusions.json`, `text-known.json`, `tier-b.json`, `generated/`, `third-party/`, `tier-c/`).
+- The Quire harness dependencies installed in `../quire/tests/harness/node_modules` (`pdfjs-dist`, `@napi-rs/canvas`, `pixelmatch`), used as the reference renderer and text extractor.
+- `qpdf` on `PATH`; saved, merged and redacted outputs are validated with `qpdf --check` and reopened.
+
+For each document it checks open/page size, render parity and text recall against pdf.js, `save` and `merge` output with qpdf, outlines, annotations/forms smoke, and (for text-bearing files) real redaction. Use `--offset` and `--limit` to run the large Tier C set in batches.
+
+## Evaluation results
+
+State as of this release:
+
+- Tier A + B: 182 of 183 pass. The only failure is an attachment-only-encrypted R6 file that `hayro-syntax` cannot open without a password.
+- Tier C (SafeDocs, 998 valid PDFs): open, render parity, save + qpdf and merge + qpdf all at 100%; text recall of at least 85% on 995 of 998 files. Redaction spot checks pass 25/25 per batch.
+- Image optimization over 1241 corpus files: 25.5% smaller in total than lossless saving, with 0 qpdf failures.
+
+## Limitations
+
+- PDFs that use attachment-only encryption (for example some R6 files that encrypt just embedded files) cannot be opened without a password.
+- Encryption on save is AES-128 (V=4/R=4) only. AES-256 (R6) output is not implemented.
+- Signatures are inspected only: no cryptographic verification and no signing.
+- Embedded fonts: TrueType `glyf` only (CFF/OpenType rejected), no shaping, no RTL/bidi, no ligatures or kerning.
+- Vector redaction removes the whole painted path when it intersects a box (only a fill-only axis-aligned rectangle is cut down to its remaining fragments); non-rectangular paths are not clipped to the box. Large page-background fills are kept.
+- `saveToTarget` does not trim vector content; it only applies lossless compression and image recompression.
+- CCITT G4 output is not implemented; scanned two-tone images are stored as 1-bit Flate.
+
+## License
+
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
