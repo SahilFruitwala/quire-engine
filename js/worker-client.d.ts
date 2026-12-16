@@ -1,5 +1,7 @@
 import type {
+  AddAttachmentOptions,
   AnnotationInfo,
+  AttachmentInfo,
   FormField,
   ImageStamp,
   MergeInput,
@@ -7,6 +9,8 @@ import type {
   NewAnnotation,
   OpenOptions,
   OutlineItem,
+  PageLabelRange,
+  PageLabelStyle,
   PageRedaction,
   PageSize,
   RenderedPage,
@@ -41,6 +45,13 @@ export interface WorkerDocumentHandle {
   stampText(page: number, stamp: TextStamp, options?: SaveOptions): Promise<Uint8Array>;
   stampImage(page: number, stamp: ImageStamp, options?: SaveOptions): Promise<Uint8Array>;
   redact(redactions: PageRedaction[], options?: SaveOptions & { color?: [number, number, number] }): Promise<Uint8Array>;
+  pageLabels(): Promise<Array<{ page: number; style: PageLabelStyle; prefix: string | null; start: number }>>;
+  pageLabel(page: number): Promise<string>;
+  setPageLabels(ranges: PageLabelRange[], options?: SaveOptions): Promise<Uint8Array>;
+  attachments(): Promise<AttachmentInfo[]>;
+  attachmentBytes(name: string): Promise<Uint8Array>;
+  addAttachment(name: string, data: Uint8Array | ArrayBuffer, options?: AddAttachmentOptions): Promise<Uint8Array>;
+  removeAttachment(name: string, options?: SaveOptions): Promise<Uint8Array>;
   free(): Promise<void>;
 }
 

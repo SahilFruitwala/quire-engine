@@ -110,6 +110,28 @@ export interface PageRedaction {
   rects: Array<[number, number, number, number]>;
 }
 
+export type PageLabelStyle = "D" | "R" | "r" | "A" | "a" | "";
+
+export interface PageLabelRange {
+  page: number;
+  style?: PageLabelStyle;
+  prefix?: string | null;
+  start?: number;
+}
+
+export interface AttachmentInfo {
+  name: string;
+  filename: string;
+  description: string | null;
+  mime: string | null;
+  size: number;
+}
+
+export interface AddAttachmentOptions extends SaveOptions {
+  mime?: string;
+  description?: string;
+}
+
 export type MergeInput =
   | Uint8Array
   | ArrayBuffer
@@ -140,6 +162,13 @@ export declare class EngineDocument {
   stampText(page: number, stamp: TextStamp, options?: SaveOptions): Uint8Array;
   stampImage(page: number, stamp: ImageStamp, options?: SaveOptions): Uint8Array;
   redact(redactions: PageRedaction[], options?: SaveOptions & { color?: [number, number, number] }): Uint8Array;
+  pageLabels(): Array<{ page: number; style: PageLabelStyle; prefix: string | null; start: number }>;
+  pageLabel(page: number): string;
+  setPageLabels(ranges: PageLabelRange[], options?: SaveOptions): Uint8Array;
+  attachments(): AttachmentInfo[];
+  attachmentBytes(name: string): Uint8Array;
+  addAttachment(name: string, data: Uint8Array | ArrayBuffer, options?: AddAttachmentOptions): Uint8Array;
+  removeAttachment(name: string, options?: SaveOptions): Uint8Array;
   free(): void;
   [Symbol.dispose](): void;
 }

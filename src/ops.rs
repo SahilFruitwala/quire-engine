@@ -542,7 +542,17 @@ fn build_resources_dict(
     PdfObj::Dict(pairs)
 }
 
-/// Finalize a modified single-document PDF while preserving `/Outlines` and `/AcroForm`.
+/// Optional overrides for catalog-level trees (`/PageLabels`, `/Names /EmbeddedFiles`).
+#[derive(Default)]
+pub(crate) struct CatalogExtras {
+    /// `Some(Some(obj))` replaces `/PageLabels`, `Some(None)` removes it, `None` preserves source.
+    pub page_labels_override: Option<Option<PdfObj>>,
+    /// `Some(Some(obj))` replaces `/Names /EmbeddedFiles`, `Some(None)` removes it, `None` preserves source.
+    pub embedded_files_override: Option<Option<PdfObj>>,
+}
+
+/// Finalize a modified single-document PDF while preserving `/Outlines`, `/AcroForm`,
+/// `/PageLabels`, and `/Names`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_single_doc(
     builder: &mut PdfBuilder,
@@ -552,6 +562,31 @@ pub(crate) fn finalize_single_doc(
     metadata: &Metadata,
     outline_override: Option<&[OutlineItem]>,
     outline_shift: Option<usize>,
+    opts: SaveOptions,
+) -> Result<Vec<u8>, EngineError> {
+    finalize_single_doc_with_extras(
+        builder,
+        pdf,
+        page_ids,
+        id_map,
+        metadata,
+        outline_override,
+        outline_shift,
+        CatalogExtras::default(),
+        opts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_single_doc_with_extras(
+    builder: &mut PdfBuilder,
+    pdf: &Pdf,
+    page_ids: &[u32],
+    id_map: &mut HashMap<ObjectIdentifier, u32>,
+    metadata: &Metadata,
+    outline_override: Option<&[OutlineItem]>,
+    outline_shift: Option<usize>,
+    extras: CatalogExtras,
     opts: SaveOptions,
 ) -> Result<Vec<u8>, EngineError> {
     let pages_root = builder.build_page_tree(page_ids);
@@ -575,9 +610,11 @@ pub(crate) fn finalize_single_doc(
         catalog.push((b"Outlines".to_vec(), PdfObj::Ref(oid)));
     }
 
-    // Preserve /AcroForm if present on the source catalog.
     let xref = pdf.xref();
-    if let Some(root) = xref.get::<Dict<'_>>(xref.root_id())
+    let src_root = xref.get::<Dict<'_>>(xref.root_id());
+
+    // Preserve /AcroForm if present on the source catalog.
+    if let Some(ref root) = src_root
         && let Some(raw_af) = root.get_raw::<Object<'_>>(b"AcroForm")
     {
         let af_obj = match raw_af {
@@ -591,6 +628,73 @@ pub(crate) fn finalize_single_doc(
         };
         if !matches!(af_obj, PdfObj::Null) {
             catalog.push((b"AcroForm".to_vec(), af_obj));
+        }
+    }
+
+    // Preserve or replace /PageLabels.
+    match extras.page_labels_override {
+        Some(Some(obj)) => catalog.push((b"PageLabels".to_vec(), obj)),
+        Some(None) => {}
+        None => {
+            if let Some(ref root) = src_root
+                && let Some(raw_pl) = root.get_raw::<Object<'_>>(b"PageLabels")
+            {
+                let pl_obj = match raw_pl {
+                    hayro::hayro_syntax::object::MaybeRef::Ref(r) => {
+                        PdfObj::Ref(builder.import_ref(xref, r.into(), id_map, false))
+                    }
+                    hayro::hayro_syntax::object::MaybeRef::NotRef(Object::Dict(d)) => {
+                        builder.import_dict(xref, &d, id_map, false)
+                    }
+                    _ => PdfObj::Null,
+                };
+                if !matches!(pl_obj, PdfObj::Null) {
+                    catalog.push((b"PageLabels".to_vec(), pl_obj));
+                }
+            }
+        }
+    }
+
+    // Preserve or update /Names (including /EmbeddedFiles).
+    match extras.embedded_files_override {
+        None => {
+            if let Some(ref root) = src_root
+                && let Some(raw_names) = root.get_raw::<Object<'_>>(b"Names")
+            {
+                let names_obj = match raw_names {
+                    hayro::hayro_syntax::object::MaybeRef::Ref(r) => {
+                        PdfObj::Ref(builder.import_ref(xref, r.into(), id_map, false))
+                    }
+                    hayro::hayro_syntax::object::MaybeRef::NotRef(Object::Dict(d)) => {
+                        builder.import_dict(xref, &d, id_map, false)
+                    }
+                    _ => PdfObj::Null,
+                };
+                if !matches!(names_obj, PdfObj::Null) {
+                    catalog.push((b"Names".to_vec(), names_obj));
+                }
+            }
+        }
+        Some(ef_override) => {
+            let mut pairs: Vec<(Vec<u8>, PdfObj)> = Vec::new();
+            if let Some(ref root) = src_root
+                && let Some(names_dict) = root.get::<Dict<'_>>(b"Names")
+                && let PdfObj::Dict(existing_pairs) =
+                    builder.import_dict(xref, &names_dict, id_map, false)
+            {
+                for (k, v) in existing_pairs {
+                    if k != b"EmbeddedFiles" {
+                        pairs.push((k, v));
+                    }
+                }
+            }
+            if let Some(ef_obj) = ef_override {
+                pairs.push((b"EmbeddedFiles".to_vec(), ef_obj));
+            }
+            if !pairs.is_empty() {
+                let names_id = builder.add(PdfObj::Dict(pairs));
+                catalog.push((b"Names".to_vec(), PdfObj::Ref(names_id)));
+            }
         }
     }
 
@@ -1038,6 +1142,14 @@ pub(crate) fn decode_pdf_text(bytes: &[u8]) -> String {
             .0
             .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)
     } else if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {

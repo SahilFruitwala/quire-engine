@@ -138,6 +138,37 @@ self.addEventListener("message", async (event) => {
         replyBytes(id, requireDoc(docId).redact(payload.redactions, payload.options));
         break;
       }
+      case "pageLabels": {
+        self.postMessage({ id, ok: true, result: requireDoc(docId).pageLabels() });
+        break;
+      }
+      case "pageLabel": {
+        self.postMessage({ id, ok: true, result: requireDoc(docId).pageLabel(payload.page) });
+        break;
+      }
+      case "setPageLabels": {
+        replyBytes(id, requireDoc(docId).setPageLabels(payload.ranges, payload.options));
+        break;
+      }
+      case "attachments": {
+        self.postMessage({ id, ok: true, result: requireDoc(docId).attachments() });
+        break;
+      }
+      case "attachmentBytes": {
+        replyBytes(id, requireDoc(docId).attachmentBytes(payload.name));
+        break;
+      }
+      case "addAttachment": {
+        replyBytes(
+          id,
+          requireDoc(docId).addAttachment(payload.name, payload.data, payload.options),
+        );
+        break;
+      }
+      case "removeAttachment": {
+        replyBytes(id, requireDoc(docId).removeAttachment(payload.name, payload.options));
+        break;
+      }
       case "free": {
         const doc = docs.get(docId);
         if (doc) {

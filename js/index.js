@@ -408,6 +408,101 @@ export class EngineDocument {
     }
   }
 
+  /**
+   * Read `/PageLabels` ranges.
+   * @returns {Array<{ page: number, style: string, prefix: string | null, start: number }>}
+   */
+  pageLabels() {
+    return JSON.parse(this.#assertOpen().pageLabelsJson());
+  }
+
+  /**
+   * Format the display page label for a 0-based page index.
+   * @param {number} page
+   * @returns {string}
+   */
+  pageLabel(page) {
+    try {
+      return this.#assertOpen().pageLabel(page);
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /**
+   * Replace `/PageLabels` ranges and return new PDF bytes.
+   * @param {Array<{ page: number, style?: string, prefix?: string | null, start?: number }>} ranges
+   * @param {{ compress?: boolean }} [options]
+   * @returns {Uint8Array}
+   */
+  setPageLabels(ranges, options) {
+    const pages = Uint32Array.from(ranges.map((r) => r.page));
+    const styles = ranges.map((r) => r.style ?? "D");
+    const prefixes = ranges.map((r) => r.prefix ?? "");
+    const starts = Uint32Array.from(ranges.map((r) => r.start ?? 1));
+    try {
+      return this.#assertOpen().setPageLabels(pages, styles, prefixes, starts, Boolean(options?.compress));
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /**
+   * List embedded file attachments from `/Names /EmbeddedFiles`.
+   * @returns {Array<{ name: string, filename: string, description: string | null, mime: string | null, size: number }>}
+   */
+  attachments() {
+    return JSON.parse(this.#assertOpen().attachmentsJson());
+  }
+
+  /**
+   * Extract raw bytes of a named embedded file attachment.
+   * @param {string} name
+   * @returns {Uint8Array}
+   */
+  attachmentBytes(name) {
+    try {
+      return this.#assertOpen().attachmentBytes(name);
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /**
+   * Add or replace an embedded file attachment and return new PDF bytes.
+   * @param {string} name
+   * @param {Uint8Array | ArrayBuffer} data
+   * @param {{ mime?: string, description?: string, compress?: boolean }} [options]
+   * @returns {Uint8Array}
+   */
+  addAttachment(name, data, options) {
+    try {
+      return this.#assertOpen().addAttachment(
+        name,
+        toBytes(data),
+        options?.mime ?? undefined,
+        options?.description ?? undefined,
+        Boolean(options?.compress),
+      );
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /**
+   * Remove a named embedded file attachment and return new PDF bytes.
+   * @param {string} name
+   * @param {{ compress?: boolean }} [options]
+   * @returns {Uint8Array}
+   */
+  removeAttachment(name, options) {
+    try {
+      return this.#assertOpen().removeAttachment(name, Boolean(options?.compress));
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
   /** Release WASM memory owned by this document. */
   free() {
     if (this.#handle) {

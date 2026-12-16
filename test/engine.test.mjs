@@ -163,4 +163,60 @@ describe("quire-engine WASM E2E", () => {
       (err) => err instanceof QuireEngineError && err.code === "freed",
     );
   });
+
+  it("reads and writes page labels and embedded file attachments", () => {
+    const b = createBlank(200, 200);
+    const merged = merge([b, b, b, b]);
+    const doc = open(merged);
+    try {
+      const labeledBytes = doc.setPageLabels(
+        [
+          { page: 0, style: "r" },
+          { page: 2, style: "D", prefix: "§", start: 7 },
+          { page: 3, style: "A", start: 27 },
+        ],
+        { compress: true },
+      );
+      const labeled = open(labeledBytes);
+      try {
+        assert.equal(labeled.pageLabels().length, 3);
+        assert.equal(labeled.pageLabel(0), "i");
+        assert.equal(labeled.pageLabel(1), "ii");
+        assert.equal(labeled.pageLabel(2), "§7");
+        assert.equal(labeled.pageLabel(3), "AA");
+
+        const payload = new TextEncoder().encode("quire attachment payload\n");
+        const withAttBytes = labeled.addAttachment("hello.txt", payload, {
+          mime: "text/plain",
+          description: "greeting",
+          compress: true,
+        });
+        const withAtt = open(withAttBytes);
+        try {
+          const atts = withAtt.attachments();
+          assert.equal(atts.length, 1);
+          assert.equal(atts[0].name, "hello.txt");
+          assert.equal(atts[0].description, "greeting");
+          assert.equal(atts[0].mime, "text/plain");
+          assert.deepEqual(withAtt.attachmentBytes("hello.txt"), payload);
+          // Page labels survived addAttachment
+          assert.equal(withAtt.pageLabel(2), "§7");
+
+          const removedBytes = withAtt.removeAttachment("hello.txt");
+          const removed = open(removedBytes);
+          try {
+            assert.equal(removed.attachments().length, 0);
+          } finally {
+            removed.free();
+          }
+        } finally {
+          withAtt.free();
+        }
+      } finally {
+        labeled.free();
+      }
+    } finally {
+      doc.free();
+    }
+  });
 });

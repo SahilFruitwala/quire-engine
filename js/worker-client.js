@@ -62,6 +62,16 @@ export class EngineWorkerClient {
         this.#call("stampImage", docId, { page, stamp, options: opts }),
       redact: (redactions, opts) =>
         this.#call("redact", docId, { redactions, options: opts }),
+      pageLabels: () => this.#call("pageLabels", docId, null),
+      pageLabel: (page) => this.#call("pageLabel", docId, { page }),
+      setPageLabels: (ranges, opts) =>
+        this.#call("setPageLabels", docId, { ranges, options: opts }),
+      attachments: () => this.#call("attachments", docId, null),
+      attachmentBytes: (name) => this.#call("attachmentBytes", docId, { name }),
+      addAttachment: (name, data, opts) =>
+        this.#call("addAttachment", docId, { name, data, options: opts }),
+      removeAttachment: (name, opts) =>
+        this.#call("removeAttachment", docId, { name, options: opts }),
       free: () => this.#call("free", docId, null),
     };
   }

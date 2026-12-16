@@ -676,3 +676,111 @@ fn negative_font_size_rtl_search_and_redaction() {
         "expected Alpha to survive partial RTL redaction"
     );
 }
+
+#[test]
+fn page_labels_read_write_and_preservation() {
+    use quire_engine::{PageLabelRange, PageLabelStyle};
+
+    let b1 = Document::create_blank(200.0, 200.0).expect("blank");
+    let d1 = Document::open(b1, None).expect("open");
+    let multi = Document::merge(
+        &[(&d1, None), (&d1, None), (&d1, None), (&d1, None)],
+        SaveOptions::default(),
+    )
+    .expect("merge");
+    let doc = Document::open(multi, None).expect("open multi");
+    assert!(doc.page_labels().is_empty());
+    assert_eq!(doc.page_label(0).expect("label 0"), "1");
+    assert_eq!(doc.page_label(3).expect("label 3"), "4");
+
+    let ranges = vec![
+        PageLabelRange {
+            page: 0,
+            style: PageLabelStyle::LowerRoman,
+            prefix: None,
+            start: 1,
+        },
+        PageLabelRange {
+            page: 2,
+            style: PageLabelStyle::Decimal,
+            prefix: Some("§".to_string()),
+            start: 7,
+        },
+        PageLabelRange {
+            page: 3,
+            style: PageLabelStyle::UpperAlpha,
+            prefix: None,
+            start: 27,
+        },
+    ];
+    let labeled_bytes = doc
+        .set_page_labels(&ranges, SaveOptions { compress: true })
+        .expect("set_page_labels");
+    let labeled = Document::open(labeled_bytes, None).expect("open labeled");
+    assert_eq!(labeled.page_labels(), ranges);
+    assert_eq!(labeled.page_label(0).expect("p0"), "i");
+    assert_eq!(labeled.page_label(1).expect("p1"), "ii");
+    assert_eq!(labeled.page_label(2).expect("p2"), "§7");
+    assert_eq!(labeled.page_label(3).expect("p3"), "AA");
+
+    // Page labels must survive save()
+    let resaved_bytes = labeled.save(SaveOptions::default()).expect("save");
+    let resaved = Document::open(resaved_bytes, None).expect("open resaved");
+    assert_eq!(resaved.page_labels(), ranges);
+}
+
+#[test]
+fn embedded_file_attachments_round_trip() {
+    let blank = Document::create_blank(200.0, 200.0).expect("blank");
+    let doc = Document::open(blank, None).expect("open");
+    assert!(doc.attachments().is_empty());
+
+    let payload = b"hello quire attachment\n";
+    let with_one = doc
+        .add_attachment(
+            "notes.txt",
+            payload,
+            Some("text/plain"),
+            Some("Test notes"),
+            SaveOptions { compress: true },
+        )
+        .expect("add notes.txt");
+    let d1 = Document::open(with_one, None).expect("open d1");
+    let list = d1.attachments();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].name, "notes.txt");
+    assert_eq!(list[0].description.as_deref(), Some("Test notes"));
+    assert_eq!(list[0].mime.as_deref(), Some("text/plain"));
+    assert_eq!(list[0].size, payload.len());
+    assert_eq!(d1.attachment_bytes("notes.txt").expect("extract"), payload);
+
+    // Add a second attachment and verify preservation across save()
+    let with_two = d1
+        .add_attachment(
+            "a.bin",
+            &[0u8, 1, 2, 255],
+            Some("application/octet-stream"),
+            None,
+            SaveOptions::default(),
+        )
+        .expect("add a.bin");
+    let d2 = Document::open(with_two, None).expect("open d2");
+    assert_eq!(d2.attachments().len(), 2);
+    assert_eq!(
+        d2.attachment_bytes("a.bin").expect("extract a.bin"),
+        &[0, 1, 2, 255]
+    );
+
+    let resaved =
+        Document::open(d2.save(SaveOptions::default()).expect("save"), None).expect("reopen");
+    assert_eq!(resaved.attachments().len(), 2);
+
+    // Remove the first attachment
+    let removed = resaved
+        .remove_attachment("notes.txt", SaveOptions::default())
+        .expect("remove");
+    let d3 = Document::open(removed, None).expect("open d3");
+    assert_eq!(d3.attachments().len(), 1);
+    assert_eq!(d3.attachments()[0].name, "a.bin");
+    assert!(d3.attachment_bytes("notes.txt").is_err());
+}

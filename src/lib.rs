@@ -3,7 +3,9 @@
 //! Minimal hayro-backed PDF engine: `open`, `pageCount`/`pageSize`, `render`, `text`.
 
 pub mod annots;
+pub mod attachments;
 pub mod forms;
+pub mod labels;
 pub mod ops;
 pub mod redact;
 pub mod text;
@@ -23,7 +25,9 @@ use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
 pub use annots::{AnnotationInfo, ImageStamp, NewAnnotation, TextStamp};
+pub use attachments::AttachmentInfo;
 pub use forms::FormField;
+pub use labels::{PageLabelRange, PageLabelStyle};
 pub use ops::{Metadata, OutlineItem, SaveOptions, SearchMatch};
 pub use text::TextItem;
 
@@ -340,6 +344,60 @@ impl Document {
         opts: SaveOptions,
     ) -> Result<Vec<u8>, EngineError> {
         redact::redact_pages(self, redactions, color, opts)
+    }
+
+    /// Read `/PageLabels` ranges sorted by starting 0-based page index.
+    pub fn page_labels(&self) -> Vec<PageLabelRange> {
+        labels::read_page_labels(&self.pdf)
+    }
+
+    /// Format the display page label for a 0-based page index (defaults to `"1"`, `"2"`, ...).
+    pub fn page_label(&self, page_index: usize) -> Result<String, EngineError> {
+        let count = self.page_count();
+        if page_index >= count {
+            return Err(EngineError::PageOutOfRange {
+                page: page_index,
+                count,
+            });
+        }
+        let ranges = labels::read_page_labels(&self.pdf);
+        Ok(labels::format_page_label(&ranges, page_index))
+    }
+
+    /// Replace `/PageLabels` ranges and return new PDF bytes.
+    pub fn set_page_labels(
+        &self,
+        ranges: &[PageLabelRange],
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        labels::set_page_labels(self, ranges, opts)
+    }
+
+    /// List embedded file attachments from `/Names /EmbeddedFiles`.
+    pub fn attachments(&self) -> Vec<AttachmentInfo> {
+        attachments::read_attachments(&self.pdf)
+    }
+
+    /// Extract the raw bytes of the named embedded file attachment.
+    pub fn attachment_bytes(&self, name: &str) -> Result<Vec<u8>, EngineError> {
+        attachments::read_attachment_bytes(&self.pdf, name)
+    }
+
+    /// Add or replace an embedded file attachment and return new PDF bytes.
+    pub fn add_attachment(
+        &self,
+        name: &str,
+        data: &[u8],
+        mime: Option<&str>,
+        description: Option<&str>,
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        attachments::add_attachment(self, name, data, mime, description, opts)
+    }
+
+    /// Remove a named embedded file attachment and return new PDF bytes.
+    pub fn remove_attachment(&self, name: &str, opts: SaveOptions) -> Result<Vec<u8>, EngineError> {
+        attachments::remove_attachment(self, name, opts)
     }
 
     pub(crate) fn pdf(&self) -> &Pdf {

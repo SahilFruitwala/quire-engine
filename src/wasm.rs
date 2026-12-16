@@ -433,6 +433,90 @@ impl WasmDocument {
             .add_annotations(page, &[annot], SaveOptions { compress })
             .map_err(to_js_err)
     }
+
+    #[wasm_bindgen(js_name = pageLabelsJson)]
+    pub fn page_labels_json(&self) -> String {
+        crate::labels::page_labels_to_json(&self.inner.page_labels())
+    }
+
+    #[wasm_bindgen(js_name = pageLabel)]
+    pub fn page_label(&self, page: usize) -> Result<String, JsValue> {
+        self.inner.page_label(page).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = setPageLabels)]
+    pub fn set_page_labels(
+        &self,
+        pages: &[u32],
+        styles: Vec<String>,
+        prefixes: Vec<String>,
+        starts: &[u32],
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        if pages.len() != styles.len()
+            || pages.len() != prefixes.len()
+            || pages.len() != starts.len()
+        {
+            return Err(to_js_err(EngineError::InvalidArgument(
+                "page label parallel arrays must have equal length".to_string(),
+            )));
+        }
+        let mut ranges = Vec::with_capacity(pages.len());
+        for i in 0..pages.len() {
+            let style = crate::PageLabelStyle::from_code(&styles[i]).map_err(to_js_err)?;
+            let prefix = if prefixes[i].is_empty() {
+                None
+            } else {
+                Some(prefixes[i].clone())
+            };
+            ranges.push(crate::PageLabelRange {
+                page: pages[i] as usize,
+                style,
+                prefix,
+                start: starts[i],
+            });
+        }
+        self.inner
+            .set_page_labels(&ranges, SaveOptions { compress })
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = attachmentsJson)]
+    pub fn attachments_json(&self) -> String {
+        crate::attachments::attachments_to_json(&self.inner.attachments())
+    }
+
+    #[wasm_bindgen(js_name = attachmentBytes)]
+    pub fn attachment_bytes(&self, name: &str) -> Result<Vec<u8>, JsValue> {
+        self.inner.attachment_bytes(name).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = addAttachment)]
+    pub fn add_attachment(
+        &self,
+        name: &str,
+        data: &[u8],
+        mime: Option<String>,
+        description: Option<String>,
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .add_attachment(
+                name,
+                data,
+                mime.as_deref(),
+                description.as_deref(),
+                SaveOptions { compress },
+            )
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = removeAttachment)]
+    pub fn remove_attachment(&self, name: &str, compress: bool) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .remove_attachment(name, SaveOptions { compress })
+            .map_err(to_js_err)
+    }
 }
 
 /// Multi-document merge builder so JS can merge arbitrary documents without re-parsing.
