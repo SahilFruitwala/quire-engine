@@ -3,6 +3,8 @@ use ab_glyph_rasterizer::{Rasterizer, point};
 use hayro_interpret::{BlendMode, DrawProps};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
 use rustc_hash::FxHashMap;
+use hayro_interpret::font::OutlineGlyph;
+use std::rc::Rc;
 use std::sync::Arc;
 use vello_cpu::color::palette::css::BLACK;
 use vello_cpu::color::{AlphaColor, Srgb};
@@ -104,6 +106,72 @@ impl GlyphBatch {
     }
 }
 
+/// The pixel position `(x, y)` of a glyph drawn with `transform`, and its sub-pixel offset.
+fn glyph_position(transform: Affine) -> (i32, i32, u8) {
+    let [_, _, _, _, e, f] = transform.as_coeffs();
+    let steps = (e * SUBPIXEL_STEPS).round() as i64;
+    let x = steps.div_euclid(SUBPIXEL_STEPS as i64) as i32;
+    let subpixel = steps.rem_euclid(SUBPIXEL_STEPS as i64) as u8;
+    let y = f.round() as i32;
+    (x, y, subpixel)
+}
+
+/// What is known about the bitmap of a glyph at one sub-pixel offset.
+#[derive(Clone, Default)]
+enum GlyphSlot {
+    /// Not looked up yet.
+    #[default]
+    Unknown,
+    Uncached,
+    Empty,
+    Glyph(Arc<CachedGlyph>),
+}
+
+impl GlyphSlot {
+    fn placement(self, x: i32, y: i32) -> CachedPlacement {
+        match self {
+            GlyphSlot::Unknown | GlyphSlot::Uncached => CachedPlacement::Uncached,
+            GlyphSlot::Empty => CachedPlacement::Empty,
+            GlyphSlot::Glyph(cached) => CachedPlacement::Glyph(PlacedGlyph {
+                x: x + cached.x,
+                y: y + cached.y,
+                cached,
+            }),
+        }
+    }
+}
+
+struct MemoEntry {
+    id: u128,
+    hint: bool,
+    linear: [u64; 4],
+    path: Rc<BezPath>,
+    hinted: bool,
+    slots: [GlyphSlot; SUBPIXEL_STEPS as usize],
+}
+
+/// A small direct-mapped table of the glyphs drawn on a page, see [`Renderer::memo_glyph`].
+pub(crate) struct GlyphMemo {
+    entries: Vec<Option<MemoEntry>>,
+}
+
+const MEMO_ENTRIES: usize = 512;
+
+impl Default for GlyphMemo {
+    fn default() -> Self {
+        Self {
+            entries: (0..MEMO_ENTRIES).map(|_| None).collect(),
+        }
+    }
+}
+
+impl GlyphMemo {
+    fn index(id: u128, linear: &[u64; 4]) -> usize {
+        let h = (id as u64) ^ ((id >> 64) as u64) ^ linear[0].rotate_left(17) ^ linear[3];
+        (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % MEMO_ENTRIES
+    }
+}
+
 /// What the glyph cache has for a glyph.
 pub(crate) enum CachedPlacement {
     /// The glyph is too large to be cached.
@@ -114,19 +182,16 @@ pub(crate) enum CachedPlacement {
 }
 
 impl Renderer<'_> {
-    /// Look up the bitmap of a glyph in the cache, rasterizing it first if it is not in there.
-    pub(crate) fn placed_glyph(
-        &mut self,
+    /// The bitmap of a glyph at a sub-pixel offset, from the cache or rasterized.
+    fn cached_glyph(
+        &self,
         glyph: u128,
         hinted: bool,
         outline: &BezPath,
         transform: Affine,
-    ) -> CachedPlacement {
-        let [a, b, c, d, e, f] = transform.as_coeffs();
-        let steps = (e * SUBPIXEL_STEPS).round() as i64;
-        let x = steps.div_euclid(SUBPIXEL_STEPS as i64) as i32;
-        let subpixel = steps.rem_euclid(SUBPIXEL_STEPS as i64) as u8;
-        let y = f.round() as i32;
+        subpixel: u8,
+    ) -> GlyphSlot {
+        let [a, b, c, d, _, _] = transform.as_coeffs();
         let key = GlyphKey {
             glyph,
             hinted,
@@ -141,7 +206,7 @@ impl Renderer<'_> {
                 let offset = f64::from(subpixel) / SUBPIXEL_STEPS;
                 let Some(rasterized) = rasterize(outline, Affine::new([a, b, c, d, offset, 0.0]))
                 else {
-                    return CachedPlacement::Uncached;
+                    return GlyphSlot::Uncached;
                 };
                 let rasterized = rasterized.map(Arc::new);
                 self.global
@@ -153,13 +218,67 @@ impl Renderer<'_> {
         };
 
         match cached {
-            None => CachedPlacement::Empty,
-            Some(cached) => CachedPlacement::Glyph(PlacedGlyph {
-                x: x + cached.x,
-                y: y + cached.y,
-                cached,
-            }),
+            None => GlyphSlot::Empty,
+            Some(cached) => GlyphSlot::Glyph(cached),
         }
+    }
+
+    /// The outline of a filled glyph, its final transform (see `fill_outline`) and its cached
+    /// bitmap, like `fill_outline` followed by `placed_glyph`, but remembered for the page in
+    /// [`GlyphMemo`], so that the glyphs of a page that repeat (most of them) skip the lookups in
+    /// the outline and glyph caches.
+    ///
+    /// Both caches only ever return the value they returned the first time for a key, and the
+    /// memo is keyed by everything the results depend on, so the results are the same.
+    pub(crate) fn memo_glyph(
+        &mut self,
+        outline: &OutlineGlyph,
+        id: u128,
+        transform: Affine,
+        hint: bool,
+    ) -> (Rc<BezPath>, Affine, CachedPlacement) {
+        let [a, b, c, d, e, f] = transform.as_coeffs();
+        let linear = [a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()];
+        let index = GlyphMemo::index(id, &linear);
+
+        let hit = matches!(
+            &self.glyph_memo.entries[index],
+            Some(entry) if entry.id == id && entry.hint == hint && entry.linear == linear
+        );
+        if !hit {
+            let (path, _, hinted) = self.fill_outline(outline, id, transform, hint);
+            self.glyph_memo.entries[index] = Some(MemoEntry {
+                id,
+                hint,
+                linear,
+                path,
+                hinted,
+                slots: Default::default(),
+            });
+        }
+
+        let entry = self.glyph_memo.entries[index].as_ref().unwrap();
+        let hinted = entry.hinted;
+        // `fill_outline` rounds the vertical offset of hinted glyphs and keeps everything else.
+        let transform = if hinted {
+            Affine::new([a, b, c, d, e, f.round()])
+        } else {
+            transform
+        };
+        let path = entry.path.clone();
+        let (x, y, subpixel) = glyph_position(transform);
+
+        let slot = match &entry.slots[usize::from(subpixel)] {
+            GlyphSlot::Unknown => {
+                let slot = self.cached_glyph(id, hinted, &path, transform, subpixel);
+                let entry = self.glyph_memo.entries[index].as_mut().unwrap();
+                entry.slots[usize::from(subpixel)] = slot.clone();
+                slot
+            }
+            slot => slot.clone(),
+        };
+
+        (path, transform, slot.placement(x, y))
     }
 
     /// Whether the bitmaps of the glyphs of a run can be combined, which is only exact if
@@ -342,16 +461,15 @@ fn blit_glyph(
         }
     }
 
+    // Columns from `right` on were not written to yet, so they are still transparent (zero), and
+    // where they overlap, at most one of the two pixels is not transparent. Or-ing therefore
+    // keeps both, and unlike a copy it does not become a call to `memcpy` for every short row.
     for row in 0..rows {
         let src = &src[row * src_stride..][..src_stride];
         let dst = &mut data[(dst_y + row) * stride + dst_x..][..src_stride];
-        let (src_shared, src_rest) = src.split_at(overlap);
-        let (dst_shared, dst_rest) = dst.split_at_mut(overlap);
-        // At most one of the two pixels is not transparent, so or-ing keeps both.
-        for (d, s) in dst_shared.iter_mut().zip(src_shared) {
+        for (d, s) in dst.iter_mut().zip(src) {
             *d |= *s;
         }
-        dst_rest.copy_from_slice(src_rest);
     }
 
     true

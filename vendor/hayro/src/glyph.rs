@@ -64,7 +64,7 @@ impl Renderer<'_> {
         self.global.hinting && glyph_run.writing_mode() == WritingMode::Horizontal
     }
 
-    fn fill_outline(
+    pub(crate) fn fill_outline(
         &self,
         glyph: &OutlineGlyph,
         id: u128,
@@ -225,13 +225,12 @@ impl Renderer<'_> {
                     };
 
                     let id = outline.identifier().glyph_key();
-                    let (path, transform, hinted) =
-                        self.fill_outline(outline, id, props.transform * glyph.transform(), hint);
-
-                    let placement = if use_cache {
-                        self.placed_glyph(id, hinted, &path, transform)
+                    let full = props.transform * glyph.transform();
+                    let (path, transform, placement) = if use_cache {
+                        self.memo_glyph(outline, id, full, hint)
                     } else {
-                        CachedPlacement::Uncached
+                        let (path, transform, _) = self.fill_outline(outline, id, full, hint);
+                        (path, transform, CachedPlacement::Uncached)
                     };
 
                     match placement {

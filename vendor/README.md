@@ -25,6 +25,7 @@ diff -ru ~/.cargo/registry/src/index.crates.io-*/hayro-0.10.0 vendor/hayro
 | hayro-font | 0.6.0 | `3edadef18b22fa36c9e836306beac99282fa1ff7` (LaurenzV/hayro) |
 | hayro-interpret | 0.10.0 | `3edadef18b22fa36c9e836306beac99282fa1ff7` (LaurenzV/hayro) |
 | vello_common | 0.4.0 | `b7e8f523b45c07a5edb806bb7241ef5afe34a882` (linebender/vello) |
+| vello_cpu | 0.4.0 | `b7e8f523b45c07a5edb806bb7241ef5afe34a882` (linebender/vello) |
 
 These versions are pinned exactly (`=x.y.z`) in the root `Cargo.toml`: on the `hayro` dependency
 and on every `[patch.crates-io]` entry (and the same entries in `fuzz/Cargo.toml`). If a vendored
@@ -150,6 +151,41 @@ Besides the soft mask change above:
 
 Upstream PR text: "Combine the bitmaps of neighboring cached glyphs into one fill" (with the
 exactness conditions above, or as an opt-in).
+
+## Why: text pages with a shared font (render 40 pages, performance-spec)
+
+A profile of 40 text pages sharing one embedded TrueType font (native and WASM) showed that glyphs
+are *not* rasterized again per page or per position (the glyph cache is keyed by a 1/4-pixel
+bucket and shared across pages, and rasterization was below 1% of the time), and that the font is
+not decoded per page either. The time went to per-glyph bookkeeping in hayro (two cache lookups per
+glyph), to copying glyph bitmaps into the combined bitmaps (one `memcpy` call per glyph row) and to
+vello_cpu painting those bitmaps through the generic image sampler. Output stays byte-identical:
+`tests/text_render.rs` and `tests/glyph_memo.rs` hold hashes recorded before these changes.
+
+4. **Per-page glyph memo** (`glyph_cache.rs` `memo_glyph`, `GlyphMemo`). A direct-mapped table of
+   512 entries, owned by the `Renderer` of a page, keyed by the glyph key, the hinting flag and the
+   bits of the linear part of the transform. It holds the outline from the outline cache, whether
+   it was hinted, and per sub-pixel offset what the glyph cache returned (or that the glyph is too
+   large to cache). Both caches always return the value they returned first for a key, so a hit
+   gives the same result as the two lookups it replaces.
+5. **Combining bitmaps by or-ing rows.** Columns at or right of the right edge of the glyphs already
+   in a combined bitmap are still zero, so or-ing a glyph row in is the same as copying it, and the
+   loop no longer turns into a `memcpy` call for every row of a few dozen bytes.
+
+## vello_cpu 0.4.0 (`vendor/vello_cpu`)
+
+Only `src/fine/common/image.rs` changed.
+
+1. **Integer-step fast path for `PlainNNImagePainter::paint_u8`.** When the image is sampled with an
+   x advance of exactly 1, no skew, pad extend, a start position exactly halfway between two
+   integers and positions far below 2^22, every `f32` sample position `x0 + i` is exact, so the
+   clamped and truncated position equals `clamp(floor(x0) + i, 0, width - 1)` computed with
+   integers; the pixels are then copied without the per-column float math. Every other case uses
+   the unchanged generic loop. This is the case of any image drawn at its own size at a whole-pixel
+   offset, such as glyph bitmaps.
+
+Upstream PR text: "Copy pixels directly in the plain nearest-neighbor image painter when the image
+is drawn unscaled at a whole-pixel offset (bit-identical)."
 
 ## Not done, upstream opportunity
 

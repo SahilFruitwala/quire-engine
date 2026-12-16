@@ -32,7 +32,7 @@ This crate has two default features:
 #![deny(missing_docs)]
 
 use fearless_simd::Level;
-use glyph_cache::GlyphCache;
+use glyph_cache::{GlyphCache, GlyphMemo};
 use hayro_interpret::Device;
 use hayro_interpret::FillRule;
 use hayro_interpret::InterpreterCache;
@@ -113,6 +113,8 @@ pub(crate) struct Renderer<'a> {
     pub(crate) blend_seen: bool,
     /// Whether the bitmaps of several glyphs were combined into one.
     pub(crate) batched_glyphs: bool,
+    /// The glyphs drawn on this page so far.
+    pub(crate) glyph_memo: GlyphMemo,
 }
 
 impl<'r> Renderer<'r> {
@@ -127,6 +129,7 @@ impl<'r> Renderer<'r> {
             layer_depth: 0,
             blend_seen: false,
             batched_glyphs: false,
+            glyph_memo: GlyphMemo::default(),
         }
     }
 

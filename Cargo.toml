@@ -51,3 +51,4 @@ hayro = { path = "vendor/hayro", version = "=0.10.0" }
 hayro-font = { path = "vendor/hayro-font", version = "=0.6.0" }
 hayro-interpret = { path = "vendor/hayro-interpret", version = "=0.10.0" }
 vello_common = { path = "vendor/vello_common", version = "=0.4.0" }
+vello_cpu = { path = "vendor/vello_cpu", version = "=0.4.0" }
