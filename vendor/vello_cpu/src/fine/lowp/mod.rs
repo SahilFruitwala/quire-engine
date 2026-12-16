@@ -16,7 +16,9 @@ mod image;
 use crate::filter::context::ScratchBuffer;
 use crate::filter::filter_lowp;
 use crate::fine::lowp::image::{BilinearImagePainter, PlainBilinearImagePainter};
-use crate::fine::{COLOR_COMPONENTS, FineKernel, Painter, Splat4thExt, TILE_HEIGHT_COMPONENTS};
+use crate::fine::{
+    COLOR_COMPONENTS, CoverageSpan, FineKernel, Painter, Splat4thExt, TILE_HEIGHT_COMPONENTS,
+};
 use crate::peniko::BlendMode;
 use crate::region::Region;
 use crate::util::NormalizedMulExt;
@@ -149,12 +151,7 @@ impl<S: Simd> FineKernel<S> for U8Kernel {
     #[inline(always)]
     #[simd]
     fn apply_tint(simd: S, dest: &mut [Self::Numeric], tint: &Tint) {
-        let premul = tint.color.premultiply();
-        let [r, g, b, a] = premul.components;
-        let to_u8 = |v: f32| (v * 255.0 + 0.5) as u8;
-        let color = u32::from_ne_bytes([to_u8(r), to_u8(g), to_u8(b), to_u8(a)]);
-
-        let tint_v = u32x8::block_splat(u32x4::splat(simd, color)).to_bytes();
+        let tint_v = tint_vector(simd, tint);
 
         match tint.mode {
             TintMode::AlphaMask => {
@@ -173,6 +170,69 @@ impl<S: Simd> FineKernel<S> for U8Kernel {
                 }
             }
         }
+    }
+
+    /// Paints, tints and composites a coverage map in one pass, see
+    /// [`FineKernel::composite_coverage`]. Every step is the one of the general path:
+    /// the painted pixel is `(0, 0, 0, coverage)`, the tint is the one of [`Self::apply_tint`]
+    /// and compositing goes through the same `alpha_composite` functions.
+    #[simd]
+    fn composite_coverage(
+        simd: S,
+        dest: &mut [Self::Numeric],
+        coverage: &CoverageSpan<'_>,
+        tint: Option<&Tint>,
+        alphas: Option<&[u8]>,
+    ) -> bool {
+        let tint = tint.map(|t| (tint_vector(simd, t), t.mode));
+        let columns = dest.len() / TILE_HEIGHT_COMPONENTS;
+        let (groups, tail) = dest.as_chunks_mut::<{ 16 * TILE_HEIGHT_COMPONENTS }>();
+        let mut done = 0;
+
+        if let Some(rows) = coverage.rows_in_bounds(columns) {
+            // 16 columns at a time: load 16 bytes of each of the four rows and transpose them
+            // into the column order of the buffer (four rows of a column next to each other).
+            for (g, group) in groups.iter_mut().enumerate() {
+                let x = g * 16;
+                let [r0, r1, r2, r3] = rows.map(|row| u8x16::from_slice(simd, &row[x..x + 16]));
+                let any = r0 | r1 | r2 | r3;
+                let mut any_bytes = [0_u8; 16];
+                any.store_slice(&mut any_bytes);
+                if u128::from_ne_bytes(any_bytes) == 0 {
+                    continue;
+                }
+                let lo01 = u16x8::from_bytes(r0.zip_low(r1));
+                let hi01 = u16x8::from_bytes(r0.zip_high(r1));
+                let lo23 = u16x8::from_bytes(r2.zip_low(r3));
+                let hi23 = u16x8::from_bytes(r2.zip_high(r3));
+                let quads = [
+                    lo01.zip_low(lo23),
+                    lo01.zip_high(lo23),
+                    hi01.zip_low(hi23),
+                    hi01.zip_high(hi23),
+                ];
+                let mut values = [0_u8; 64];
+                for (q, quad) in quads.into_iter().enumerate() {
+                    quad.to_bytes()
+                        .store_slice(&mut values[q * 16..q * 16 + 16]);
+                }
+                for (c, chunk) in group.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                    let v = u64::from_ne_bytes(values[c * 8..c * 8 + 8].try_into().unwrap());
+                    composite_coverage_block(simd, chunk, v, g * 8 + c, tint, alphas);
+                }
+            }
+            done = groups.len() * 8;
+        }
+
+        let rest: &mut [u8] = if done == 0 { dest } else { tail };
+        for (c, chunk) in rest.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            let i = done + c;
+            let [a0, a1, a2, a3] = coverage.column(2 * i);
+            let [b0, b1, b2, b3] = coverage.column(2 * i + 1);
+            let v = u64::from_ne_bytes([a0, a1, a2, a3, b0, b1, b2, b3]);
+            composite_coverage_block(simd, chunk, v, i, tint, alphas);
+        }
+        true
     }
 
     /// Composites a solid color onto a buffer using alpha blending.
@@ -526,7 +586,7 @@ mod fill {
     /// Formula: `result = src + bg * (1 - src_alpha)`
     /// This implements the Porter-Duff "source over" operator.
     #[inline(always)]
-    fn alpha_composite_inner<S: Simd>(
+    pub(super) fn alpha_composite_inner<S: Simd>(
         _s: S,
         bg: u8x32<S>,
         src: u8x32<S>,
@@ -623,7 +683,7 @@ mod alpha_fill {
     /// The mask value modulates both the source contribution and the inverse alpha.
     #[inline(always)]
     #[simd]
-    fn alpha_composite_inner<S: Simd>(
+    pub(super) fn alpha_composite_inner<S: Simd>(
         s: S,
         dest: &mut [u8],
         masks: &[u8; 8],
@@ -645,6 +705,60 @@ mod alpha_fill {
 
         res.store_slice(dest);
     }
+}
+
+/// Paint, tint and composite the 8 pixels (two columns) `values` of a coverage map onto `chunk`,
+/// the `index`th block of 8 pixels of the span, see [`U8Kernel::composite_coverage`].
+#[inline(always)]
+fn composite_coverage_block<S: Simd>(
+    simd: S,
+    chunk: &mut [u8; 32],
+    values: u64,
+    index: usize,
+    tint: Option<(u8x32<S>, TintMode)>,
+    alphas: Option<&[u8]>,
+) {
+    const ALPHA_ONLY: [u8; 32] = [
+        0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0,
+        0, 255, 0, 0, 0, 255,
+    ];
+    // A source pixel of zero leaves the destination as it is on both compositing paths:
+    // `(bg * 255 + 255) >> 8 == bg` (checked exhaustively in the tests).
+    if values == 0 {
+        return;
+    }
+    // Every pixel as `(a, a, a, a)`: the `splat_4th` of the painted `(0, 0, 0, a)`.
+    let splat = expand_alphas(simd, u64x2::splat(simd, values).to_bytes());
+    let alpha_only = || u8x32::from_slice(simd, &ALPHA_ONLY);
+    let src = match tint {
+        None => splat & alpha_only(),
+        Some((tint_v, TintMode::AlphaMask)) => tint_v.normalized_mul(splat),
+        Some((tint_v, TintMode::Multiply)) => (splat & alpha_only()).normalized_mul(tint_v),
+    };
+
+    if let Some(alphas) = alphas {
+        // As `alpha_fill::alpha_composite`.
+        let mask = alphas[index * 8..index * 8 + 8].try_into().unwrap();
+        let (lo, hi) = simd.split_u8x32(src);
+        let odd = lo.unzip_high(hi);
+        let src_a = odd.unzip_high(odd);
+        alpha_fill::alpha_composite_inner(simd, chunk, &mask, src, src_a);
+    } else {
+        // As `fill::alpha_composite`.
+        let one_minus_alpha = 255 - src.splat_4th();
+        let bg_v = u8x32::from_slice(simd, chunk);
+        fill::alpha_composite_inner(simd, bg_v, src, one_minus_alpha).store_slice(chunk);
+    }
+}
+
+/// The premultiplied tint color as `u8`, repeated for 8 pixels.
+#[inline(always)]
+fn tint_vector<S: Simd>(simd: S, tint: &Tint) -> u8x32<S> {
+    let premul = tint.color.premultiply();
+    let [r, g, b, a] = premul.components;
+    let to_u8 = |v: f32| (v * 255.0 + 0.5) as u8;
+    let color = u32::from_ne_bytes([to_u8(r), to_u8(g), to_u8(b), to_u8(a)]);
+    u32x8::block_splat(u32x4::splat(simd, color)).to_bytes()
 }
 
 #[inline(always)]

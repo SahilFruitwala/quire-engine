@@ -42,7 +42,7 @@ and was 57% of the profile of the worst remaining file. Output must stay byte-id
 
 ## vello_common 0.4.0 (`vendor/vello_common`)
 
-Only `src/mask.rs` changed.
+`src/mask.rs` changed as follows (and `src/paint.rs` and `Mask::data` for coverage maps, below).
 
 1. **Vectorized luminance.** `Mask::new_luminance` computed
    `(r/255 * 0.2126 + g/255 * 0.7152 + b/255 * 0.0722) * 255 + 0.5` per pixel in scalar `f32`.
@@ -152,6 +152,11 @@ Besides the soft mask change above:
 Upstream PR text: "Combine the bitmaps of neighboring cached glyphs into one fill" (with the
 exactness conditions above, or as an opt-in).
 
+6. **One byte per pixel.** Cached glyphs and combined bitmaps are coverage maps (`vello_cpu::Mask`,
+   one byte per pixel) instead of RGBA pixmaps of `(0, 0, 0, coverage)` pixels, drawn through the
+   new `ImageSource::Coverage` (see vello_common and vello_cpu below). Zeroing, or-ing and the
+   overlap check of combined bitmaps touch a quarter of the bytes.
+
 ## Why: text pages with a shared font (render 40 pages, performance-spec)
 
 A profile of 40 text pages sharing one embedded TrueType font (native and WASM) showed that glyphs
@@ -172,9 +177,43 @@ vello_cpu painting those bitmaps through the generic image sampler. Output stays
    in a combined bitmap are still zero, so or-ing a glyph row in is the same as copying it, and the
    loop no longer turns into a `memcpy` call for every row of a few dozen bytes.
 
+## Coverage maps (vello_common `src/paint.rs`, `src/mask.rs`; vello_cpu `src/fine/`)
+
+Text at 150 dpi was slow per pixel, not per glyph: every pixel of a glyph bitmap went through the
+image painter (16 bytes copied per column), then a tint pass over the whole buffer, then the
+compositing pass. Glyph renderers composite one-byte coverage straight into the destination.
+
+- vello_common: `ImageSource::Coverage(Mask)` (new, `#[doc(hidden)]`): a coverage map that stands
+  for a pixmap of premultiplied `(0, 0, 0, coverage)` pixels. `Mask::data()` (new, additive).
+- vello_cpu: in `Fine::indexed_fill`, a coverage image with the normal blend mode and no mask, whose
+  columns are sampled exactly as the integer-step shortcut of the plain nearest-neighbor painter
+  (conditions repeated: no skew, nearest neighbor, x advance 1, pad extend in x, start halfway
+  between two integers; rows computed with the painter's own `f32` operations) goes to the new
+  `FineKernel::composite_coverage`. The u8 kernel paints, tints and composites in one pass with the
+  same operations as before (the tint of `apply_tint`, then the `alpha_composite_inner` of the
+  `fill` or `alpha_fill` path, depending on per-pixel alphas), transposing 16 columns of the map
+  at a time, and skips 8-pixel blocks without coverage (a zero source leaves the destination as
+  it is on both paths). The f32 kernel has no such path; it, and every other case, turns the map
+  into the RGBA pixmap it stands for and takes the general path.
+
+Byte-identical: `tests/coverage_blit.rs` draws the same coverage both ways through the whole
+pipeline (every coverage value against every opaque grey, a colour ramp and random translucent
+destinations; untinted, 19 tint colours including translucent ones and a multiply tint; whole-pixel,
+fractional, padded and partly off-target rectangles; u8 and f32 pipelines) and compares every byte.
+
+Tried and dropped: combining tinted glyphs as well. That is only exact if every pixel is composited
+the way its own glyph's rectangle would have (edge tiles round differently, see above), which needs
+a second per-pixel map; it was byte-identical but 6-35% slower in WASM than drawing tinted glyphs one
+by one. Also tried: a reused scratch bitmap for combining (no measurable change) and a shortcut for
+fully covered opaque blocks (no measurable change).
+
+Upstream PR text: "Add a one-byte coverage image source and composite it with a fused tint and
+source-over kernel in the u8 pipeline (bit-identical to the RGBA image path)."
+
 ## vello_cpu 0.4.0 (`vendor/vello_cpu`)
 
-Changed: `src/fine/common/image.rs`, `src/fine/mod.rs`, `src/fine/lowp/mod.rs`.
+Changed: `src/fine/common/image.rs`, `src/fine/mod.rs`, `src/fine/lowp/mod.rs` (the blank-row
+skip below, and coverage maps, above).
 
 1. **Integer-step fast path for `PlainNNImagePainter::paint_u8`.** When the image is sampled with an
    x advance of exactly 1, no skew, pad extend, a start position exactly halfway between two
