@@ -174,7 +174,7 @@ vello_cpu painting those bitmaps through the generic image sampler. Output stays
 
 ## vello_cpu 0.4.0 (`vendor/vello_cpu`)
 
-Only `src/fine/common/image.rs` changed.
+Changed: `src/fine/common/image.rs`, `src/fine/mod.rs`, `src/fine/lowp/mod.rs`.
 
 1. **Integer-step fast path for `PlainNNImagePainter::paint_u8`.** When the image is sampled with an
    x advance of exactly 1, no skew, pad extend, a start position exactly halfway between two
@@ -186,6 +186,18 @@ Only `src/fine/common/image.rs` changed.
 
 Upstream PR text: "Copy pixels directly in the plain nearest-neighbor image painter when the image
 is drawn unscaled at a whole-pixel offset (bit-identical)."
+
+2. **Skip the fine stage where a strip row has nothing to draw** (`fine/mod.rs`
+   `rasterize_region`). With `TargetInit::Clear` and the u8 kernel (new `FineKernel::solid_rgba8`,
+   `None` for the f32 kernel), a row of tiles with no commands is written straight into the target
+   as the clear color, instead of filling the scratch buffer and transposing it out through `pack`.
+   In a row whose commands are only paint fills (no layers, no isolated background), the columns
+   left and right of the commands' combined span are filled the same way and the clear, commands
+   and pack run only over that span. `pack` copies u8 values unchanged, so the bytes are the same.
+   A blank 150 dpi Letter page went from 0.48 to 0.19 ms in WASM.
+
+Upstream PR text: "Write uncovered strip rows and row margins directly as the clear color instead of
+running them through the fine buffer and pack (bit-identical)."
 
 ## Not done, upstream opportunity
 
