@@ -446,13 +446,17 @@ pub fn merge_documents(
     }
 
     let pages_root = builder.build_page_tree(&page_ids);
-    let catalog_id = builder.add(PdfObj::Dict(vec![
+    let mut catalog = vec![
         (b"Type".to_vec(), PdfObj::name(b"Catalog")),
         (b"Pages".to_vec(), PdfObj::Ref(pages_root)),
-    ]));
-
-    let meta = read_metadata(inputs[0].0.pdf());
-    let info_id = build_info_dict(&mut builder, &meta);
+    ];
+    // The output takes the first input's document-level metadata: /Info and XMP.
+    let first = inputs[0].0.pdf();
+    if let Some(xmp) = carry_xmp_metadata(&mut builder, first, None) {
+        catalog.push((b"Metadata".to_vec(), xmp));
+    }
+    let catalog_id = builder.add(PdfObj::Dict(catalog));
+    let info_id = carry_info_dict(&mut builder, first);
 
     builder.write_pdf(catalog_id, info_id, opts.compress)
 }
@@ -704,11 +708,19 @@ pub(crate) fn finalize_single_doc_with_extras(
         }
     }
 
+    // Preserve the XMP /Metadata stream, kept in step with a metadata update.
+    let xmp_update = extras.merge_info.then_some(metadata);
+    if let Some(xmp) = carry_xmp_metadata(builder, pdf, xmp_update) {
+        catalog.push((b"Metadata".to_vec(), xmp));
+    }
+
     let catalog_id = builder.add(PdfObj::Dict(catalog));
     let info_id = if extras.merge_info {
         build_merged_info_dict(builder, pdf, metadata)
     } else {
-        build_info_dict(builder, metadata)
+        // Every other edit carries the whole source /Info over, custom keys included.
+        build_merged_info_dict(builder, pdf, &Metadata::default())
+            .or_else(|| build_info_dict(builder, metadata))
     };
     builder.write_pdf_encrypted(catalog_id, info_id, opts.compress, extras.encrypt)
 }
@@ -1192,6 +1204,44 @@ fn build_merged_info_dict(builder: &mut PdfBuilder, pdf: &Pdf, update: &Metadata
         Some(pairs) if !pairs.is_empty() => Some(builder.add(info)),
         _ => None,
     }
+}
+
+/// The source `/Info` dictionary copied whole (custom keys included). Falls back to the keys
+/// hayro reads when the dictionary itself cannot be located.
+pub(crate) fn carry_info_dict(builder: &mut PdfBuilder, pdf: &Pdf) -> Option<u32> {
+    build_merged_info_dict(builder, pdf, &Metadata::default())
+        .or_else(|| build_info_dict(builder, &read_metadata(pdf)))
+}
+
+/// The source catalog's XMP `/Metadata` stream, ready to put on the new catalog.
+///
+/// With `update`, the packet's mirrored properties (dc:title, dc:creator, dc:description,
+/// pdf:Keywords, xmp:CreatorTool, pdf:Producer) are rewritten to match. A packet that cannot be
+/// decoded or edited is carried over unchanged rather than dropped.
+fn carry_xmp_metadata(
+    builder: &mut PdfBuilder,
+    pdf: &Pdf,
+    update: Option<&Metadata>,
+) -> Option<PdfObj> {
+    let xref = pdf.xref();
+    let root = xref.get::<Dict<'_>>(xref.root_id())?;
+    let stream = root.get::<hayro::hayro_syntax::object::Stream<'_>>(b"Metadata")?;
+
+    if let Some(update) = update
+        && let Ok(decoded) = stream.decoded()
+        && let Some(edited) = crate::xmp::update_xmp(&decoded, update)
+    {
+        let mut dict = match builder.import_dict(xref, stream.dict(), &mut HashMap::new(), false) {
+            PdfObj::Dict(d) => d,
+            _ => Vec::new(),
+        };
+        dict.retain(|(k, _)| !matches!(k.as_slice(), b"Length" | b"Filter" | b"DecodeParms"));
+        let id = builder.add(PdfObj::Stream { dict, data: edited });
+        return Some(PdfObj::Ref(id));
+    }
+
+    let obj = builder.import_hayro_object(xref, Object::Stream(stream), &mut HashMap::new());
+    Some(PdfObj::Ref(builder.add(obj)))
 }
 
 /// The document's `/Info` dictionary, which hayro does not expose (it only parses a few keys).

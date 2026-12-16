@@ -809,7 +809,10 @@ fn rewrite_ops_stream<'a>(
                     continue;
                 }
                 if op == b"n" || paint_kind(op).is_some() {
-                    changed |= resolve_path(cx, &mut path, op, gs, out);
+                    if resolve_path(cx, &mut path, op, gs, out) {
+                        changed = true;
+                        cx.mark_redacted();
+                    }
                     continue;
                 }
                 flush_path(&mut path, gs, out);
@@ -826,6 +829,7 @@ fn rewrite_ops_stream<'a>(
                     .collect();
                 if !hit.is_empty() && !is_page_background(region, cx.page_bounds, &hit) {
                     changed = true;
+                    cx.mark_redacted();
                     continue;
                 }
             }

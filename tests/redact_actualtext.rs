@@ -301,3 +301,34 @@ BT /F1 16 Tf 36 270 Td (page words) Tj ET
         1
     );
 }
+
+#[test]
+fn alt_on_a_redacted_vector_path_is_scrubbed() {
+    let content = "\
+BT /F1 16 Tf 36 270 Td (visible words) Tj ET
+/Figure << /MCID 9 /Alt (PATH-ALT-SECRET) >> BDC
+0 0 1 rg 100 100 80 60 re f
+EMC
+/Figure << /MCID 10 /Alt (KEPT-PATH-ALT) >> BDC
+0 1 0 rg 300 20 40 30 re f
+EMC
+";
+    let doc = Document::open(page_pdf(content), None).expect("open");
+    // Upright top-left coordinates: the first rectangle spans y 140..200 from the top.
+    let bytes = doc
+        .redact(
+            &[(0, vec![[110.0, 150.0, 20.0, 20.0]])],
+            [0.0, 0.0, 0.0],
+            SaveOptions { compress: false },
+        )
+        .expect("redact");
+    let all = all_bytes(&bytes);
+    assert!(
+        !contains(&all, "PATH-ALT-SECRET"),
+        "/Alt of the redacted path survived"
+    );
+    assert!(
+        contains(&all, "KEPT-PATH-ALT"),
+        "/Alt of untouched content must stay"
+    );
+}

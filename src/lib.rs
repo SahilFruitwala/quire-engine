@@ -20,6 +20,7 @@ pub mod text;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 pub mod writer;
+mod xmp;
 
 use std::cell::RefCell;
 use std::fmt;
