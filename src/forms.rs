@@ -11,8 +11,7 @@ use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIde
 
 use crate::fonts::FontEmbedder;
 use crate::ops::{
-    SaveOptions, build_info_dict, decode_pdf_text, encode_pdf_text, read_metadata,
-    rotation_to_degrees,
+    SaveOptions, carry_info_dict, decode_pdf_text, encode_pdf_text, rotation_to_degrees,
 };
 use crate::writer::{PdfBuilder, PdfObj};
 use crate::{Document, EngineError};
@@ -309,7 +308,7 @@ pub fn fill_form(
         }
     }
 
-    let info_id = build_info_dict(&mut builder, &read_metadata(pdf));
+    let info_id = carry_info_dict(&mut builder, pdf);
     builder.write_pdf(root_id, info_id, opts.compress)
 }
 
