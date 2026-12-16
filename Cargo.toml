@@ -42,3 +42,9 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = "debuginfo"
+
+# Patched dependencies, vendored with their upstream version. See vendor/README.md.
+[patch.crates-io]
+hayro = { path = "vendor/hayro" }
+hayro-interpret = { path = "vendor/hayro-interpret" }
+vello_common = { path = "vendor/vello_common" }
