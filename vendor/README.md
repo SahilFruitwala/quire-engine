@@ -17,6 +17,21 @@ To see exactly what differs from upstream:
 diff -ru ~/.cargo/registry/src/index.crates.io-*/hayro-0.10.0 vendor/hayro
 ```
 
+## Upstream versions
+
+| Crate | Upstream version (crates.io) | Upstream commit (`.cargo_vcs_info.json`) |
+| --- | --- | --- |
+| hayro | 0.10.0 | `3edadef18b22fa36c9e836306beac99282fa1ff7` (LaurenzV/hayro) |
+| hayro-font | 0.6.0 | `3edadef18b22fa36c9e836306beac99282fa1ff7` (LaurenzV/hayro) |
+| hayro-interpret | 0.10.0 | `3edadef18b22fa36c9e836306beac99282fa1ff7` (LaurenzV/hayro) |
+| vello_common | 0.4.0 | `b7e8f523b45c07a5edb806bb7241ef5afe34a882` (linebender/vello) |
+
+These versions are pinned exactly (`=x.y.z`) in the root `Cargo.toml`: on the `hayro` dependency
+and on every `[patch.crates-io]` entry (and the same entries in `fuzz/Cargo.toml`). If a vendored
+copy is replaced by a different version, cargo refuses to build until the pins and this table are
+updated together. Updating means: take the new published crate, re-apply the patches below, and
+update the pins, this table and `Cargo.lock` in one change.
+
 ## Why: soft masks (performance-spec RC6)
 
 hayro renders every soft mask into a pixmap the size of the whole page and converts all of it to

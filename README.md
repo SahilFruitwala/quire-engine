@@ -309,6 +309,28 @@ npm run test:evals  # corpus evaluations (see below)
 
 For each document it checks open/page size, render parity and text recall against pdf.js, `save` and `merge` output with qpdf, outlines, annotations/forms smoke, and (for text-bearing files) real redaction. Use `--offset` and `--limit` to run the large Tier C set in batches.
 
+## Fuzzing
+
+`fuzz/` is a [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) crate with its own Cargo
+workspace, so it is never part of the main or the WASM build. It needs a nightly toolchain and
+`cargo install cargo-fuzz`.
+
+| Target | What it does with the input |
+| --- | --- |
+| `load_render` | Opens it, renders and extracts text from the first pages, reads metadata, outline, forms, annotations, labels, attachments and signatures, searches |
+| `redact` | Redacts a box and the whole page (text, images, vectors), saves, reopens the result and exercises it |
+| `save_roundtrip` | Saves (compressed and not), rotates a page, sets metadata, reopens each result and saves again |
+
+```sh
+cd fuzz
+cargo +nightly fuzz run load_render corpus/load_render seeds -- -max_total_time=300
+```
+
+`fuzz/seeds/` holds the PDFs that the tests in `tests/` build, as the starting corpus;
+`corpus/` and `artifacts/` are ignored by git. A crash is saved in `fuzz/artifacts/<target>/`;
+reproduce it with `cargo +nightly fuzz run <target> <file>`, fix the engine, and add the input as a
+regression test in `tests/`.
+
 ## Evaluation results
 
 State as of this release:

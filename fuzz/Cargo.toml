@@ -1,0 +1,47 @@
+[package]
+name = "quire-engine-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+quire-engine = { path = ".." }
+
+# Standalone workspace, so the fuzz crate is never part of the main or WASM build.
+[workspace]
+members = ["."]
+
+# Same vendored crates as the root Cargo.toml (patches do not carry over to other workspaces).
+[patch.crates-io]
+hayro = { path = "../vendor/hayro", version = "=0.10.0" }
+hayro-font = { path = "../vendor/hayro-font", version = "=0.6.0" }
+hayro-interpret = { path = "../vendor/hayro-interpret", version = "=0.10.0" }
+vello_common = { path = "../vendor/vello_common", version = "=0.4.0" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "load_render"
+path = "fuzz_targets/load_render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redact"
+path = "fuzz_targets/redact.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "save_roundtrip"
+path = "fuzz_targets/save_roundtrip.rs"
+test = false
+doc = false
+bench = false
