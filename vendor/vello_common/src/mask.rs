@@ -139,6 +139,12 @@ impl Mask {
         self.0.height
     }
 
+    /// The mask values, row by row (`width * height` bytes).
+    #[inline(always)]
+    pub fn data(&self) -> &[u8] {
+        &self.0.data
+    }
+
     /// Sample the value at a specific location.
     ///
     /// This function might panic or yield a wrong result if the location

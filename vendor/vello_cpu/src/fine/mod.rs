@@ -19,7 +19,9 @@ pub(crate) use crate::fine::common::gradient::calculate_t_vals;
 pub(crate) use crate::fine::common::gradient::linear::SimdLinearKind;
 pub(crate) use crate::fine::common::gradient::radial::SimdRadialKind;
 pub(crate) use crate::fine::common::gradient::sweep::SimdSweepKind;
-use crate::fine::common::image::{FilteredImagePainter, NNImagePainter, PlainNNImagePainter};
+use crate::fine::common::image::{
+    FilteredImagePainter, NNImagePainter, PlainNNImagePainter, extend_mode,
+};
 use crate::fine::common::rounded_blurred_rect::BlurredRoundedRectFiller;
 use crate::peniko::{BlendMode, ImageQuality};
 use crate::region::Region;
@@ -39,7 +41,7 @@ use vello_common::fearless_simd::{
     u32x8,
 };
 use vello_common::filter_effects::Filter;
-use vello_common::kurbo::Affine;
+use vello_common::kurbo::{Affine, Point};
 use vello_common::mask::Mask;
 use vello_common::paint::{ImageResolver, ImageSource, Paint, PremulColor, Tint};
 use vello_common::pixmap::Pixmap;
@@ -440,6 +442,24 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
         mask: Option<&Mask>,
     );
 
+    /// Composite a coverage map, painted like a pixmap of `(0, 0, 0, coverage)` pixels, tinted
+    /// with `tint` and composited with source-over (and the optional `alphas`) onto `dest`, with
+    /// exactly the result of painting that pixmap with the plain nearest-neighbor painter, then
+    /// applying the tint, then compositing the result.
+    ///
+    /// Returns `false` (and leaves `dest` untouched) if the kernel has no such path, in which
+    /// case the caller takes the general one.
+    #[inline(always)]
+    fn composite_coverage(
+        _simd: S,
+        _dest: &mut [Self::Numeric],
+        _coverage: &CoverageSpan<'_>,
+        _tint: Option<&Tint>,
+        _alphas: Option<&[u8]>,
+    ) -> bool {
+        false
+    }
+
     /// Fill a row scratch span with a solid color, optionally modulated by per-pixel alphas.
     #[inline(always)]
     fn fill_solid(simd: S, dest: &mut [Self::Numeric], color: PremulColor, alphas: Option<&[u8]>) {
@@ -451,6 +471,109 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
             Self::alpha_composite_solid(simd, dest, color, alphas);
         }
     }
+}
+
+/// Where the pixel columns of a span sample a coverage map ([`ImageSource::Coverage`]).
+///
+/// Column `i` of the span samples column `clamp(start + i, 0, width - 1)` of the map, and the
+/// four pixel rows of the tile sample the map rows starting at the byte offsets in `rows`.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct CoverageSpan<'a> {
+    data: &'a [u8],
+    width: usize,
+    rows: [usize; Tile::HEIGHT as usize],
+    start: i64,
+}
+
+impl CoverageSpan<'_> {
+    /// The coverage of the four pixels of column `i`, top to bottom.
+    #[inline(always)]
+    pub(crate) fn column(&self, i: usize) -> [u8; 4] {
+        let x = (self.start + i as i64).clamp(0, self.width as i64 - 1) as usize;
+        let [r0, r1, r2, r3] = self.rows;
+        [
+            self.data[r0 + x],
+            self.data[r1 + x],
+            self.data[r2 + x],
+            self.data[r3 + x],
+        ]
+    }
+}
+
+/// The columns sampled by an image that is drawn from a coverage map, if they are the ones of
+/// the integer-step shortcut of the plain nearest-neighbor painter (see
+/// `PlainNNImagePainter::paint_u8_integer_steps`, whose conditions are repeated here exactly):
+/// no skew, nearest neighbor, an x advance of exactly 1, pad extend in x, a start position
+/// exactly halfway between two integers and positions far below 2^22. The rows are computed
+/// with the same `f32` operations as that painter.
+#[inline(always)]
+fn coverage_span<'a, S: Simd>(
+    simd: S,
+    image: &EncodedImage,
+    mask: &'a Mask,
+    start_x: f64,
+    start_y: f64,
+    columns: usize,
+) -> Option<CoverageSpan<'a>> {
+    if image.has_skew()
+        || !image.nearest_neighbor()
+        || !matches!(image.sampler.x_extend, crate::peniko::Extend::Pad)
+        || mask.width() == 0
+        || mask.height() == 0
+    {
+        return None;
+    }
+
+    let start_pos = image.transform * Point::new(start_x, start_y);
+    let x0 = start_pos.x as f32;
+    let integer_steps = image.x_advance.x as f32 == 1.0
+        && image.y_advance.x as f32 == 0.0
+        && x0.is_finite()
+        && x0 - x0.floor() == 0.5
+        && x0.abs() + (columns as f32) < 4_194_304.0;
+    if !integer_steps {
+        return None;
+    }
+
+    let width = mask.width() as usize;
+    let height = mask.height() as f32;
+    let ys = extend_mode(
+        f32x4::splat_pos(
+            simd,
+            start_pos.y as f32,
+            image.x_advance.y as f32,
+            image.y_advance.y as f32,
+        ),
+        image.sampler.y_extend,
+        f32x4::splat(simd, height),
+        f32x4::splat(simd, 1.0 / height),
+    )
+    .to_int::<u32x4<S>>();
+
+    Some(CoverageSpan {
+        data: mask.data(),
+        width,
+        rows: core::array::from_fn(|r| ys[r] as usize * width),
+        start: x0.floor() as i64,
+    })
+}
+
+/// A pixmap of premultiplied `(0, 0, 0, coverage)` pixels, which is what a coverage map stands for.
+fn coverage_pixmap(mask: &Mask) -> Pixmap {
+    let mut data = vec![0_u8; mask.data().len() * 4];
+    for (pixel, &a) in data.as_chunks_mut::<4>().0.iter_mut().zip(mask.data()) {
+        pixel[3] = a;
+    }
+    Pixmap::from_parts(
+        data,
+        mask.width(),
+        mask.height(),
+        vello_common::pixmap::PixelMetadata {
+            may_have_transparency: true,
+            alpha_type: crate::peniko::ImageAlphaType::AlphaPremultiplied,
+        },
+    )
 }
 
 pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
@@ -1086,6 +1209,24 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                         .unwrap_or_else(|| panic!("Image {:?} not found in registry", id)),
                     ImageSource::ExternalTexture { .. } => {
                         unimplemented!("External textures are not supported by `vello_cpu`")
+                    }
+                    ImageSource::Coverage(mask) => {
+                        if default_blend && attrs.mask.is_none() {
+                            if let Some(coverage) =
+                                coverage_span(simd, image, mask, sampler_x, sampler_y, width)
+                            {
+                                if T::composite_coverage(
+                                    simd,
+                                    dest,
+                                    &coverage,
+                                    image.tint.as_ref(),
+                                    alphas,
+                                ) {
+                                    return;
+                                }
+                            }
+                        }
+                        alloc::sync::Arc::new(coverage_pixmap(mask))
                     }
                 };
                 let tint = image.tint.as_ref();

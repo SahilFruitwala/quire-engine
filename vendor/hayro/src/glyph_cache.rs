@@ -8,8 +8,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use vello_cpu::color::palette::css::BLACK;
 use vello_cpu::color::{AlphaColor, Srgb};
-use vello_cpu::peniko::{self, ImageAlphaType, ImageQuality, ImageSampler};
-use vello_cpu::{Image, ImageSource, PixelMetadata, Pixmap, Tint, TintMode};
+use vello_cpu::peniko::{self, ImageQuality, ImageSampler};
+use vello_cpu::{Image, ImageSource, Mask, Tint, TintMode};
 
 const SUBPIXEL_STEPS: f64 = 4.0;
 const MAX_CACHED_SIZE: f64 = 128.0;
@@ -25,7 +25,8 @@ pub(crate) struct GlyphKey {
 }
 
 pub(crate) struct CachedGlyph {
-    pixmap: Arc<Pixmap>,
+    /// The coverage of each pixel, one byte per pixel.
+    coverage: Mask,
     x: i32,
     y: i32,
 }
@@ -40,11 +41,11 @@ pub(crate) struct PlacedGlyph {
 
 impl PlacedGlyph {
     fn width(&self) -> i32 {
-        i32::from(self.cached.pixmap.width())
+        i32::from(self.cached.coverage.width())
     }
 
     fn height(&self) -> i32 {
-        i32::from(self.cached.pixmap.height())
+        i32::from(self.cached.coverage.height())
     }
 
     pub(crate) fn right(&self) -> i32 {
@@ -55,8 +56,8 @@ impl PlacedGlyph {
         self.y + self.height()
     }
 
-    pub(crate) fn cached_pixmap(&self) -> Arc<Pixmap> {
-        self.cached.pixmap.clone()
+    pub(crate) fn cached_coverage(&self) -> Mask {
+        self.cached.coverage.clone()
     }
 }
 
@@ -326,21 +327,20 @@ impl Renderer<'_> {
 
             if group.len() == 1 || width > i32::from(u16::MAX) || height > i32::from(u16::MAX) {
                 let g = &group[0];
-                self.draw_glyph_pixmap(g.cached.pixmap.clone(), g.x, g.y, color);
+                self.draw_glyph_coverage(g.cached.coverage.clone(), g.x, g.y, color);
                 start += 1;
                 continue;
             }
 
-            let mut pixmap = Pixmap::new(width as u16, height as u16);
-            let stride = width as usize * 4;
-            let data = pixmap.data_as_u8_slice_mut();
+            let stride = width as usize;
+            let mut data = vec![0_u8; stride * height as usize];
             let mut placed = 0;
             // Right edge of everything copied so far: glyphs that start behind it overlap nothing.
             let mut right = i32::MIN;
             let mut used = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
 
             for g in group {
-                if !blit_glyph(data, stride, (x0, y0), g, right) {
+                if !blit_glyph(&mut data, stride, (x0, y0), g, right) {
                     break;
                 }
                 right = right.max(g.right());
@@ -355,14 +355,14 @@ impl Renderer<'_> {
 
             if placed == 1 {
                 let g = &group[0];
-                self.draw_glyph_pixmap(g.cached.pixmap.clone(), g.x, g.y, color);
+                self.draw_glyph_coverage(g.cached.coverage.clone(), g.x, g.y, color);
             } else {
                 self.batched_glyphs = true;
                 // Only the part of the bitmap that was written to can have visible pixels. The
                 // fill covers whole rows of the used part: it is aligned to the pixel grid.
                 let (ux0, uy0, ux1, uy1) = used;
-                self.draw_glyph_pixmap_region(
-                    Arc::new(pixmap),
+                self.draw_glyph_coverage_region(
+                    Mask::from_parts(data, width as u16, height as u16),
                     (x0, y0),
                     (ux0 - x0, uy0 - y0, ux1 - x0, uy1 - y0),
                     color,
@@ -376,21 +376,23 @@ impl Renderer<'_> {
     }
 
     /// Draw a glyph bitmap with its top left corner at `(x, y)`.
-    pub(crate) fn draw_glyph_pixmap(
+    pub(crate) fn draw_glyph_coverage(
         &mut self,
-        pixmap: Arc<Pixmap>,
+        coverage: Mask,
         x: i32,
         y: i32,
         color: AlphaColor<Srgb>,
     ) {
-        let (width, height) = (i32::from(pixmap.width()), i32::from(pixmap.height()));
-        self.draw_glyph_pixmap_region(pixmap, (x, y), (0, 0, width, height), color);
+        let (width, height) = (i32::from(coverage.width()), i32::from(coverage.height()));
+        self.draw_glyph_coverage_region(coverage, (x, y), (0, 0, width, height), color);
     }
 
     /// Draw the `(x0, y0, x1, y1)` part of a bitmap that has its top left corner at `origin`.
-    fn draw_glyph_pixmap_region(
+    ///
+    /// The bitmap is drawn as an image of `(0, 0, 0, coverage)` pixels, tinted with `color`.
+    fn draw_glyph_coverage_region(
         &mut self,
-        pixmap: Arc<Pixmap>,
+        coverage: Mask,
         origin: (i32, i32),
         region: (i32, i32, i32, i32),
         color: AlphaColor<Srgb>,
@@ -401,7 +403,7 @@ impl Renderer<'_> {
         )));
         self.ctx.set_paint_transform(Affine::IDENTITY);
         self.ctx.set_paint(Image {
-            image: ImageSource::Pixmap(pixmap),
+            image: ImageSource::Coverage(coverage),
             sampler: ImageSampler {
                 x_extend: peniko::Extend::Pad,
                 y_extend: peniko::Extend::Pad,
@@ -439,11 +441,11 @@ fn blit_glyph(
     glyph: &PlacedGlyph,
     right: i32,
 ) -> bool {
-    let src = glyph.cached.pixmap.data_as_u8_slice();
-    let src_stride = glyph.width() as usize * 4;
+    let src = glyph.cached.coverage.data();
+    let src_stride = glyph.width() as usize;
     // Pixels left of `overlap` may be shared with earlier glyphs.
-    let overlap = right.saturating_sub(glyph.x).clamp(0, glyph.width()) as usize * 4;
-    let dst_x = (glyph.x - origin.0) as usize * 4;
+    let overlap = right.saturating_sub(glyph.x).clamp(0, glyph.width()) as usize;
+    let dst_x = (glyph.x - origin.0) as usize;
     let dst_y = (glyph.y - origin.1) as usize;
     let rows = glyph.height() as usize;
 
@@ -451,10 +453,7 @@ fn blit_glyph(
         for row in 0..rows {
             let src = &src[row * src_stride..][..overlap];
             let dst = &data[(dst_y + row) * stride + dst_x..][..overlap];
-            let shared = src
-                .chunks_exact(4)
-                .zip(dst.chunks_exact(4))
-                .any(|(s, d)| s[3] != 0 && d[3] != 0);
+            let shared = src.iter().zip(dst).any(|(&s, &d)| s != 0 && d != 0);
             if shared {
                 return false;
             }
@@ -531,24 +530,13 @@ fn rasterize(outline: &BezPath, transform: Affine) -> Option<Option<CachedGlyph>
         rasterizer.draw_line(to_point(last), to_point(start));
     }
 
-    // TODO: Store a single coverage channel once vello supports one-channel images.
-    let mut data = vec![0; usize::from(width) * usize::from(height) * 4];
+    let mut data = vec![0; usize::from(width) * usize::from(height)];
     rasterizer.for_each_pixel(|idx, coverage| {
-        data[idx * 4 + 3] = (coverage.min(1.0) * 255.0).round() as u8;
+        data[idx] = (coverage.min(1.0) * 255.0).round() as u8;
     });
 
-    let pixmap = Pixmap::from_parts(
-        data,
-        width,
-        height,
-        PixelMetadata {
-            may_have_transparency: true,
-            alpha_type: ImageAlphaType::AlphaPremultiplied,
-        },
-    );
-
     Some(Some(CachedGlyph {
-        pixmap: Arc::new(pixmap),
+        coverage: Mask::from_parts(data, width, height),
         x: x0 as i32,
         y: y0 as i32,
     }))

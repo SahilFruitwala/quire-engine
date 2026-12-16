@@ -250,7 +250,7 @@ impl Renderer<'_> {
                             batch.push(glyph);
                         }
                         CachedPlacement::Glyph(glyph) => {
-                            self.draw_glyph_pixmap(glyph.cached_pixmap(), glyph.x, glyph.y, color);
+                            self.draw_glyph_coverage(glyph.cached_coverage(), glyph.x, glyph.y, color);
                         }
                         CachedPlacement::Uncached => {
                             self.flush_glyphs(&mut batch, color);

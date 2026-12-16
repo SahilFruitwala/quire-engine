@@ -103,6 +103,12 @@ pub enum ImageSource {
         /// Whether the source region may contain non-opaque pixels.
         may_have_transparency: bool,
     },
+    /// A coverage map: one byte per pixel, drawn as if it were a pixmap of premultiplied
+    /// pixels `(0, 0, 0, coverage)` (for example a glyph bitmap, usually with a tint).
+    ///
+    /// Only `vello_cpu` supports this source.
+    #[doc(hidden)]
+    Coverage(crate::mask::Mask),
 }
 
 impl ImageSource {
@@ -132,7 +138,7 @@ impl ImageSource {
     pub fn may_have_transparency(&self) -> bool {
         match self {
             Self::Pixmap(p) => p.may_have_transparency(),
-            Self::Atlas(_) => true,
+            Self::Atlas(_) | Self::Coverage(_) => true,
             Self::ExternalTexture {
                 may_have_transparency,
                 ..
