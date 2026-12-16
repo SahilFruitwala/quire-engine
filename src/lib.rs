@@ -21,6 +21,7 @@ pub mod text;
 mod wasm;
 pub mod writer;
 
+use std::cell::RefCell;
 use std::fmt;
 use std::sync::Arc;
 
@@ -125,6 +126,14 @@ impl std::error::Error for EngineError {}
 pub struct Document {
     cell: PdfCell,
     byte_len: usize,
+    /// The rasterizer's scene and scratch buffers from the last render, reused by the next one so
+    /// they are not grown again from empty for every page.
+    raster: RefCell<Option<Raster>>,
+}
+
+struct Raster {
+    ctx: RenderContext,
+    resources: Resources,
 }
 
 impl Document {
@@ -140,6 +149,7 @@ impl Document {
             Ok(pdf) => Ok(Self {
                 cell: PdfCell::open(pdf),
                 byte_len,
+                raster: RefCell::new(None),
             }),
             Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected)) => {
                 Err(EngineError::Password)
@@ -235,13 +245,28 @@ impl Document {
             let scale = (dpi / 72.0) * page_user_unit(page);
 
             let interpreter_settings = InterpreterSettings::default();
-            let render_settings = RenderSettings::default();
+            // The target is cleared to opaque white below, which lets hayro use faster drawing
+            // paths that are only exact on an opaque target.
+            let render_settings = RenderSettings {
+                opaque_target: true,
+                ..RenderSettings::default()
+            };
 
             // Mirrors `hayro::render`, but rasterizes straight into `buf` instead of allocating a
             // fresh pixmap (which would be zero-filled, then overwritten by the background, then
             // handed over). The dimensions fit in u16 because of MAX_RENDER_DIM.
             let (w16, h16) = (target_w as u16, target_h as u16);
-            let mut ctx = RenderContext::new(w16, h16);
+            let mut raster = match self.raster.borrow_mut().take() {
+                Some(mut raster) => {
+                    raster.ctx.reset_and_resize(w16, h16);
+                    raster
+                }
+                None => Raster {
+                    ctx: RenderContext::new(w16, h16),
+                    resources: Resources::default(),
+                },
+            };
+            let ctx = &mut raster.ctx;
             let transform = Affine::scale_non_uniform(f64::from(scale), f64::from(scale))
                 * page.initial_transform(true).to_kurbo();
             caches.render.with_page(|cache| {
@@ -250,7 +275,7 @@ impl Document {
                     cache,
                     &interpreter_settings,
                     &render_settings,
-                    &mut ctx,
+                    ctx,
                     transform,
                 );
             });
@@ -263,12 +288,13 @@ impl Document {
                 .expect("buffer length equals width * height * 4");
             ctx.render_with(
                 target,
-                &mut Resources::default(),
+                &mut raster.resources,
                 RasterizerSettings {
                     target_init: TargetInit::Clear(WHITE),
                     ..Default::default()
                 },
             );
+            *self.raster.borrow_mut() = Some(raster);
             Ok((target_w, target_h))
         })
     }
@@ -569,6 +595,7 @@ impl Document {
     /// freeing their memory for reuse. Output is unaffected; the next call rebuilds what it needs.
     pub fn clear_cache(&self) {
         self.cell.with_dependent(|_, caches| caches.clear());
+        *self.raster.borrow_mut() = None;
     }
 
     /// Positioned text of one page with per-character boxes, through the document's text cache.

@@ -77,6 +77,65 @@ Only `src/mask.rs` changed.
 Upstream PR text: "Only render and convert the bounding box of a soft mask. A page-sized pixmap
 was allocated, rendered and converted to luminance for every soft mask, even for tiny masks."
 
+## Why: text pages (render at 150 dpi, performance-spec)
+
+A page of black text spends its time in per-glyph work, not in rasterizing glyphs (those come from
+the glyph cache): about 1 microsecond per glyph for the rectangle fill, the encoded image paint and
+the compositing of a tiny bitmap, plus, for pages with the standard 14 fonts, a perfect-hash and
+SipHash lookup of the glyph name for every glyph. Output must stay byte-identical, which
+`tests/text_render.rs` checks (hashes recorded from the unmodified engine).
+
+## hayro-font 0.6.0 (`vendor/hayro-font`)
+
+`src/standard_font.rs` and `src/lib.rs` changed.
+
+1. **Cached widths for the standard fonts.** `StandardKind::glyph_stretch` and `glyph_width`
+   looked up `code_to_ps_name(code)` and then `StandardFont::get_width(name)` (a `phf` map, which
+   hashes the name with SipHash) for every glyph that is shown. The result only depends on the
+   code, so it is now computed on first use and kept in a 256-entry table of `AtomicU32` (the
+   bits of the `f32`, or a marker for "no width"). Same values, so the same output. This took
+   about 14% off a Helvetica text page at 150 dpi in WASM and 24% at 72 dpi.
+2. **Cheaper `GlyphIdentifier::glyph_key`.** It SipHashed the glyph and the font program on every
+   call, once per glyph shown. The font program already has a 128-bit `content_hash()`, so the
+   key is now that hash xor the glyph id times an odd constant: for one font this is injective
+   (distinct glyphs never share a key); across fonts two keys only collide when the 128-bit
+   content hashes differ by exactly the difference of the glyph terms. The keys are only used as
+   cache keys.
+
+Upstream PR text: "Cache the width of the standard-font glyph of each code instead of looking it
+up by name for every glyph that is drawn, and derive `glyph_key` from the font's content hash
+instead of hashing again."
+
+## hayro 0.10.0, text (`vendor/hayro`, `glyph.rs`, `glyph_cache.rs`, `lib.rs`, `mask.rs`)
+
+Besides the soft mask change above:
+
+1. **Combined glyph bitmaps.** A cached glyph used to be drawn with one `fill_rect` of its bitmap
+   each. Neighboring glyphs of a run are now copied into one bitmap (at most 128 glyphs, 4096 x 96
+   pixels, glyphs at most 24 pixels apart) that is drawn with one fill. Pixels no glyph covers are
+   fully transparent, which composites to the pixel below, and a glyph that would share a
+   non-transparent pixel with one already in the bitmap starts a new bitmap, so each pixel is
+   composited once with the value it had before. This removes most of the per-glyph strip
+   generation, paint encoding and command bucketing (about 40% of the time of a text page at
+   150 dpi in WASM).
+2. **Only where that is exact.** vello_cpu composites tiles that a rectangle covers completely
+   slightly differently (rounding of `(bg * (255 - a) + 255) >> 8 + src` against
+   `(bg * (255 - a) + src * mask + 255) >> 8`) from tiles it covers partly, so a different
+   rectangle can change a pixel by one. For black text on an opaque target both give the same
+   value. So bitmaps are only combined for opaque black text (`color == BLACK`, so no tint and no
+   opacity), with the normal blend mode, no soft mask, outside of transparency groups, and on a
+   target that is cleared to an opaque color. The last one is new API: `RenderSettings::opaque_target`
+   (default `false`, so other users of `hayro::render*` are unaffected).
+3. **Blend modes on the page redraw it.** If a root-level draw or group has a blend mode other
+   than normal, vello_cpu draws the whole page into a transparent buffer first (`root_is_blend_target`),
+   so the target is not opaque after all, including for text that came before the blend mode.
+   `render_into` notices this (`Renderer::blend_seen`) and, only if bitmaps were combined,
+   `reset()`s the context and draws the page again without combining. With `opaque_target` set
+   the context must therefore be empty when `render_into` is called.
+
+Upstream PR text: "Combine the bitmaps of neighboring cached glyphs into one fill" (with the
+exactness conditions above, or as an opt-in).
+
 ## Not done, upstream opportunity
 
 With the above, the remaining cost of a page that paints through a page-sized soft mask is in

@@ -36,6 +36,8 @@ impl Renderer<'_> {
     ) {
         let settings = *self.ctx.render_settings();
         let global = self.global;
+        self.layer_depth += 1;
+        self.note_blend_mode(blend_mode);
         self.ctx.push_layer(
             None,
             Some(convert_blend_mode(blend_mode)),
@@ -55,6 +57,7 @@ impl Renderer<'_> {
     }
 
     pub(super) fn pop_transparency_group(&mut self) {
+        self.layer_depth -= 1;
         self.ctx.pop_layer();
     }
 }

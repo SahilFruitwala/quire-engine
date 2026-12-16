@@ -656,6 +656,8 @@ fn small_mask_boxes_match_huge_mask_boxes() {
             1 => (rng.range(300.0, 900.0), rng.range(300.0, 900.0)),
             _ => (rng.range(10.0, 250.0), rng.range(10.0, 250.0)),
         };
+        // 6.28 is a plain bound for the random angle (not TAU): the recorded output depends on it.
+        #[allow(clippy::approx_constant)]
         let angle = if round % 3 == 0 {
             0.0
         } else {

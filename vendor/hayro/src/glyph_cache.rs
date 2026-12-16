@@ -1,5 +1,6 @@
 use crate::Renderer;
 use ab_glyph_rasterizer::{Rasterizer, point};
+use hayro_interpret::{BlendMode, DrawProps};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -27,15 +28,100 @@ pub(crate) struct CachedGlyph {
     y: i32,
 }
 
+/// A cached glyph at its position on the target.
+pub(crate) struct PlacedGlyph {
+    cached: Arc<CachedGlyph>,
+    /// The position of the top left corner of the glyph's pixmap on the target.
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+}
+
+impl PlacedGlyph {
+    fn width(&self) -> i32 {
+        i32::from(self.cached.pixmap.width())
+    }
+
+    fn height(&self) -> i32 {
+        i32::from(self.cached.pixmap.height())
+    }
+
+    pub(crate) fn right(&self) -> i32 {
+        self.x + self.width()
+    }
+
+    pub(crate) fn bottom(&self) -> i32 {
+        self.y + self.height()
+    }
+
+    pub(crate) fn cached_pixmap(&self) -> Arc<Pixmap> {
+        self.cached.pixmap.clone()
+    }
+}
+
+/// Glyphs of one run whose bitmaps are drawn together, see [`Renderer::flush_glyphs`].
+#[derive(Default)]
+pub(crate) struct GlyphBatch {
+    glyphs: Vec<PlacedGlyph>,
+    /// The bounds `(x0, y0, x1, y1)` of all glyphs.
+    bounds: (i32, i32, i32, i32),
+}
+
+/// Bitmaps are only combined while they stay within this many pixels of each other...
+const MAX_GAP: i32 = 24;
+/// ... and the combined bitmap stays within these dimensions.
+const MAX_BATCH_WIDTH: i32 = 4096;
+const MAX_BATCH_HEIGHT: i32 = 96;
+const MAX_BATCH_GLYPHS: usize = 128;
+
+impl GlyphBatch {
+    /// Whether `glyph` may join the glyphs of the batch.
+    pub(crate) fn accepts(&self, glyph: &PlacedGlyph) -> bool {
+        if self.glyphs.is_empty() {
+            return true;
+        }
+
+        let (x0, y0, x1, y1) = self.bounds;
+        self.glyphs.len() < MAX_BATCH_GLYPHS
+            && glyph.x <= x1 + MAX_GAP
+            && glyph.right() >= x0 - MAX_GAP
+            && glyph.right().max(x1) - glyph.x.min(x0) <= MAX_BATCH_WIDTH
+            && glyph.bottom().max(y1) - glyph.y.min(y0) <= MAX_BATCH_HEIGHT
+    }
+
+    pub(crate) fn push(&mut self, glyph: PlacedGlyph) {
+        self.bounds = if self.glyphs.is_empty() {
+            (glyph.x, glyph.y, glyph.right(), glyph.bottom())
+        } else {
+            let (x0, y0, x1, y1) = self.bounds;
+            (
+                x0.min(glyph.x),
+                y0.min(glyph.y),
+                x1.max(glyph.right()),
+                y1.max(glyph.bottom()),
+            )
+        };
+        self.glyphs.push(glyph);
+    }
+}
+
+/// What the glyph cache has for a glyph.
+pub(crate) enum CachedPlacement {
+    /// The glyph is too large to be cached.
+    Uncached,
+    /// The glyph has no pixels.
+    Empty,
+    Glyph(PlacedGlyph),
+}
+
 impl Renderer<'_> {
-    pub(crate) fn fill_cached_glyph(
+    /// Look up the bitmap of a glyph in the cache, rasterizing it first if it is not in there.
+    pub(crate) fn placed_glyph(
         &mut self,
         glyph: u128,
         hinted: bool,
         outline: &BezPath,
         transform: Affine,
-        color: AlphaColor<Srgb>,
-    ) -> bool {
+    ) -> CachedPlacement {
         let [a, b, c, d, e, f] = transform.as_coeffs();
         let steps = (e * SUBPIXEL_STEPS).round() as i64;
         let x = steps.div_euclid(SUBPIXEL_STEPS as i64) as i32;
@@ -55,7 +141,7 @@ impl Renderer<'_> {
                 let offset = f64::from(subpixel) / SUBPIXEL_STEPS;
                 let Some(rasterized) = rasterize(outline, Affine::new([a, b, c, d, offset, 0.0]))
                 else {
-                    return false;
+                    return CachedPlacement::Uncached;
                 };
                 let rasterized = rasterized.map(Arc::new);
                 self.global
@@ -66,18 +152,137 @@ impl Renderer<'_> {
             }
         };
 
-        let Some(cached) = cached else {
-            return true;
-        };
+        match cached {
+            None => CachedPlacement::Empty,
+            Some(cached) => CachedPlacement::Glyph(PlacedGlyph {
+                x: x + cached.x,
+                y: y + cached.y,
+                cached,
+            }),
+        }
+    }
 
-        let (width, height) = (cached.pixmap.width(), cached.pixmap.height());
+    /// Whether the bitmaps of the glyphs of a run can be combined, which is only exact if
+    /// compositing a fully transparent pixel leaves the target untouched and if the way a pixel is
+    /// composited does not depend on the extent of the rectangle it is filled with.
+    ///
+    /// vello_cpu composites tiles that are fully covered by a rectangle slightly differently
+    /// (rounding) from tiles that are only partly covered. For black text on an opaque target both
+    /// agree, for anything else a different rectangle can change a pixel by one: a tinted glyph,
+    /// or a target that has pixels which are neither fully transparent nor fully opaque.
+    pub(crate) fn can_batch_glyphs(&self, props: &DrawProps<'_>, color: AlphaColor<Srgb>) -> bool {
+        self.opaque_target
+            && self.layer_depth == 0
+            && color == BLACK
+            && props.soft_mask.is_none()
+            && matches!(props.blend_mode, BlendMode::Normal)
+    }
+
+    /// Draw the glyphs of `batch`, then empty it.
+    ///
+    /// Drawing a glyph costs a rectangle fill (strips, paint, commands) of its own. To avoid that
+    /// for every character, the bitmaps of neighboring glyphs are copied into one bitmap that is
+    /// drawn with a single fill. Pixels that are not covered by any glyph are fully transparent,
+    /// which does not change what is below them, and a glyph that would share a non-transparent
+    /// pixel with a glyph that is already in the bitmap starts a new bitmap instead, so every
+    /// pixel is still composited exactly once, with the exact value it had before.
+    pub(crate) fn flush_glyphs(&mut self, batch: &mut GlyphBatch, color: AlphaColor<Srgb>) {
+        let glyphs = core::mem::take(&mut batch.glyphs);
+        let mut start = 0;
+
+        while start < glyphs.len() {
+            let group = &glyphs[start..];
+            let (x0, y0, x1, y1) = group.iter().fold(
+                (i32::MAX, i32::MAX, i32::MIN, i32::MIN),
+                |(x0, y0, x1, y1), g| {
+                    (
+                        x0.min(g.x),
+                        y0.min(g.y),
+                        x1.max(g.right()),
+                        y1.max(g.bottom()),
+                    )
+                },
+            );
+            let (width, height) = (x1 - x0, y1 - y0);
+
+            if group.len() == 1 || width > i32::from(u16::MAX) || height > i32::from(u16::MAX) {
+                let g = &group[0];
+                self.draw_glyph_pixmap(g.cached.pixmap.clone(), g.x, g.y, color);
+                start += 1;
+                continue;
+            }
+
+            let mut pixmap = Pixmap::new(width as u16, height as u16);
+            let stride = width as usize * 4;
+            let data = pixmap.data_as_u8_slice_mut();
+            let mut placed = 0;
+            // Right edge of everything copied so far: glyphs that start behind it overlap nothing.
+            let mut right = i32::MIN;
+            let mut used = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+
+            for g in group {
+                if !blit_glyph(data, stride, (x0, y0), g, right) {
+                    break;
+                }
+                right = right.max(g.right());
+                used = (
+                    used.0.min(g.x),
+                    used.1.min(g.y),
+                    used.2.max(g.right()),
+                    used.3.max(g.bottom()),
+                );
+                placed += 1;
+            }
+
+            if placed == 1 {
+                let g = &group[0];
+                self.draw_glyph_pixmap(g.cached.pixmap.clone(), g.x, g.y, color);
+            } else {
+                self.batched_glyphs = true;
+                // Only the part of the bitmap that was written to can have visible pixels. The
+                // fill covers whole rows of the used part: it is aligned to the pixel grid.
+                let (ux0, uy0, ux1, uy1) = used;
+                self.draw_glyph_pixmap_region(
+                    Arc::new(pixmap),
+                    (x0, y0),
+                    (ux0 - x0, uy0 - y0, ux1 - x0, uy1 - y0),
+                    color,
+                );
+            }
+            start += placed;
+        }
+
+        batch.glyphs = glyphs;
+        batch.glyphs.clear();
+    }
+
+    /// Draw a glyph bitmap with its top left corner at `(x, y)`.
+    pub(crate) fn draw_glyph_pixmap(
+        &mut self,
+        pixmap: Arc<Pixmap>,
+        x: i32,
+        y: i32,
+        color: AlphaColor<Srgb>,
+    ) {
+        let (width, height) = (i32::from(pixmap.width()), i32::from(pixmap.height()));
+        self.draw_glyph_pixmap_region(pixmap, (x, y), (0, 0, width, height), color);
+    }
+
+    /// Draw the `(x0, y0, x1, y1)` part of a bitmap that has its top left corner at `origin`.
+    fn draw_glyph_pixmap_region(
+        &mut self,
+        pixmap: Arc<Pixmap>,
+        origin: (i32, i32),
+        region: (i32, i32, i32, i32),
+        color: AlphaColor<Srgb>,
+    ) {
         self.ctx.set_transform(Affine::translate((
-            f64::from(x) + f64::from(cached.x),
-            f64::from(y) + f64::from(cached.y),
+            f64::from(origin.0),
+            f64::from(origin.1),
         )));
         self.ctx.set_paint_transform(Affine::IDENTITY);
         self.ctx.set_paint(Image {
-            image: ImageSource::Pixmap(cached.pixmap.clone()),
+            image: ImageSource::Pixmap(pixmap),
             sampler: ImageSampler {
                 x_extend: peniko::Extend::Pad,
                 y_extend: peniko::Extend::Pad,
@@ -92,14 +297,64 @@ impl Renderer<'_> {
                 mode: TintMode::AlphaMask,
             }));
         }
-        self.ctx
-            .fill_rect(&Rect::new(0.0, 0.0, f64::from(width), f64::from(height)));
+        self.ctx.fill_rect(&Rect::new(
+            f64::from(region.0),
+            f64::from(region.1),
+            f64::from(region.2),
+            f64::from(region.3),
+        ));
         if tint {
             self.ctx.set_tint(None);
         }
-
-        true
     }
+}
+
+/// Copy the pixmap of `glyph` into `data`, a bitmap of `stride` bytes per row whose top left
+/// pixel is at `origin`, unless a non-transparent pixel of the glyph is on a non-transparent pixel
+/// of `data`, in which case `false` is returned and `data` is unchanged. Glyphs placed so far
+/// end at or before `right` (they may extend beyond it in height only).
+fn blit_glyph(
+    data: &mut [u8],
+    stride: usize,
+    origin: (i32, i32),
+    glyph: &PlacedGlyph,
+    right: i32,
+) -> bool {
+    let src = glyph.cached.pixmap.data_as_u8_slice();
+    let src_stride = glyph.width() as usize * 4;
+    // Pixels left of `overlap` may be shared with earlier glyphs.
+    let overlap = right.saturating_sub(glyph.x).clamp(0, glyph.width()) as usize * 4;
+    let dst_x = (glyph.x - origin.0) as usize * 4;
+    let dst_y = (glyph.y - origin.1) as usize;
+    let rows = glyph.height() as usize;
+
+    if overlap > 0 {
+        for row in 0..rows {
+            let src = &src[row * src_stride..][..overlap];
+            let dst = &data[(dst_y + row) * stride + dst_x..][..overlap];
+            let shared = src
+                .chunks_exact(4)
+                .zip(dst.chunks_exact(4))
+                .any(|(s, d)| s[3] != 0 && d[3] != 0);
+            if shared {
+                return false;
+            }
+        }
+    }
+
+    for row in 0..rows {
+        let src = &src[row * src_stride..][..src_stride];
+        let dst = &mut data[(dst_y + row) * stride + dst_x..][..src_stride];
+        let (src_shared, src_rest) = src.split_at(overlap);
+        let (dst_shared, dst_rest) = dst.split_at_mut(overlap);
+        // At most one of the two pixels is not transparent, so or-ing keeps both.
+        for (d, s) in dst_shared.iter_mut().zip(src_shared) {
+            *d |= *s;
+        }
+        dst_rest.copy_from_slice(src_rest);
+    }
+
+    true
 }
 
 fn rasterize(outline: &BezPath, transform: Affine) -> Option<Option<CachedGlyph>> {

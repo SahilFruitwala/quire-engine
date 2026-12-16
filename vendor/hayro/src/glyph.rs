@@ -1,3 +1,4 @@
+use crate::glyph_cache::{CachedPlacement, GlyphBatch};
 use crate::{Renderer, convert_fill_rule};
 use hayro_interpret::font::{Glyph, GlyphRun, OutlineGlyph};
 use hayro_interpret::hayro_cmap::WritingMode;
@@ -214,6 +215,9 @@ impl Renderer<'_> {
                 let use_cache = self.global.glyph_caching
                     && self.global.aliasing_threshold.is_none()
                     && glyph_run.writing_mode() == WritingMode::Horizontal;
+                let batching = use_cache && self.can_batch_glyphs(props, color);
+                let (width, height) = (i32::from(self.ctx.width()), i32::from(self.ctx.height()));
+                let mut batch = GlyphBatch::default();
                 let clip_path = self.begin_fill_run(props, Rect::ZERO);
                 for glyph in glyph_run.glyphs() {
                     let Glyph::Outline(outline) = &**glyph else {
@@ -224,12 +228,40 @@ impl Renderer<'_> {
                     let (path, transform, hinted) =
                         self.fill_outline(outline, id, props.transform * glyph.transform(), hint);
 
-                    if !use_cache || !self.fill_cached_glyph(id, hinted, &path, transform, color) {
-                        self.ctx.set_paint(color);
-                        self.ctx.set_transform(transform);
-                        self.ctx.fill_path(path.as_ref());
+                    let placement = if use_cache {
+                        self.placed_glyph(id, hinted, &path, transform)
+                    } else {
+                        CachedPlacement::Uncached
+                    };
+
+                    match placement {
+                        CachedPlacement::Empty => {}
+                        CachedPlacement::Glyph(glyph) if batching => {
+                            // A glyph that is completely off the target draws nothing.
+                            if glyph.right() <= 0
+                                || glyph.bottom() <= 0
+                                || glyph.x >= width
+                                || glyph.y >= height
+                            {
+                                continue;
+                            }
+                            if !batch.accepts(&glyph) {
+                                self.flush_glyphs(&mut batch, color);
+                            }
+                            batch.push(glyph);
+                        }
+                        CachedPlacement::Glyph(glyph) => {
+                            self.draw_glyph_pixmap(glyph.cached_pixmap(), glyph.x, glyph.y, color);
+                        }
+                        CachedPlacement::Uncached => {
+                            self.flush_glyphs(&mut batch, color);
+                            self.ctx.set_paint(color);
+                            self.ctx.set_transform(transform);
+                            self.ctx.fill_path(path.as_ref());
+                        }
                     }
                 }
+                self.flush_glyphs(&mut batch, color);
                 self.finish_run(clip_path);
             }
             Paint::Pattern(_) => {

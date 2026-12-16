@@ -105,6 +105,14 @@ pub(crate) struct Renderer<'a> {
     pub(crate) inside_pattern: bool,
     pub(crate) soft_mask_cache: FxHashMap<u128, Mask>,
     pub(crate) in_type3_glyph: bool,
+    /// Whether the target is known to be fully opaque outside of transparency groups.
+    pub(crate) opaque_target: bool,
+    /// The number of transparency groups that are currently open.
+    pub(crate) layer_depth: u32,
+    /// Whether something with a blend mode other than normal was drawn.
+    pub(crate) blend_seen: bool,
+    /// Whether the bitmaps of several glyphs were combined into one.
+    pub(crate) batched_glyphs: bool,
 }
 
 impl<'r> Renderer<'r> {
@@ -115,6 +123,10 @@ impl<'r> Renderer<'r> {
             inside_pattern: false,
             soft_mask_cache: FxHashMap::default(),
             in_type3_glyph: false,
+            opaque_target: false,
+            layer_depth: 0,
+            blend_seen: false,
+            batched_glyphs: false,
         }
     }
 
@@ -133,6 +145,7 @@ impl<'r> Renderer<'r> {
     fn apply_draw_props(&mut self, props: &DrawProps<'_>) {
         self.ctx.set_transform(props.transform);
         self.apply_soft_mask(props.soft_mask.as_ref());
+        self.note_blend_mode(props.blend_mode);
         self.ctx
             .set_blend_mode(convert_blend_mode(props.blend_mode));
     }
@@ -140,8 +153,18 @@ impl<'r> Renderer<'r> {
     fn apply_image_props(&mut self, props: &ImageDrawProps<'_>) {
         self.ctx.set_transform(props.transform);
         self.apply_soft_mask(props.soft_mask.as_ref());
+        self.note_blend_mode(props.blend_mode);
         self.ctx
             .set_blend_mode(convert_blend_mode(props.blend_mode));
+    }
+
+    /// Remember that the page uses a blend mode other than normal. vello_cpu then draws the whole
+    /// page onto a transparent buffer first, so the target is not opaque after all and the glyphs
+    /// that were combined (see [`Renderer::flush_glyphs`]) have to be drawn one by one instead.
+    pub(crate) fn note_blend_mode(&mut self, blend_mode: BlendMode) {
+        if !matches!(blend_mode, BlendMode::Normal) {
+            self.blend_seen = true;
+        }
     }
 }
 
@@ -228,6 +251,12 @@ pub struct RenderSettings {
     pub hinting: bool,
     /// Whether rasterized glyphs should be cached and reused.
     pub glyph_caching: bool,
+    /// Whether the target the page is rendered onto is cleared to an opaque color before the page
+    /// is drawn. [`render_into`] only knows what it is drawing, not what it is drawn onto, so
+    /// optimizations that need an opaque target are only used when this is set. They are exact
+    /// (the output does not change) as long as the page has no blend modes; if it does, the page is
+    /// drawn a second time without them.
+    pub opaque_target: bool,
 }
 
 impl Default for RenderSettings {
@@ -237,6 +266,7 @@ impl Default for RenderSettings {
             aliasing_threshold: None,
             hinting: true,
             glyph_caching: true,
+            opaque_target: false,
         }
     }
 }
@@ -302,6 +332,9 @@ pub fn render<'a>(
 }
 
 /// Render a page into the given [`RenderContext`] with the given transform.
+///
+/// If [`RenderSettings::opaque_target`] is set, the context must not contain anything that was
+/// drawn before: the page may be drawn a second time after the context has been reset.
 pub fn render_into<'a>(
     page: &'a Page<'a>,
     cache: &RenderCache<'a>,
@@ -310,6 +343,43 @@ pub fn render_into<'a>(
     ctx: &mut RenderContext,
     transform: Affine,
 ) {
+    let redo = render_page(
+        page,
+        cache,
+        interpreter_settings,
+        render_settings,
+        ctx,
+        transform,
+        render_settings.opaque_target,
+    );
+
+    if redo {
+        // The page uses blend modes after all: draw it again without the shortcuts that are only
+        // exact on an opaque target.
+        ctx.reset();
+        render_page(
+            page,
+            cache,
+            interpreter_settings,
+            render_settings,
+            ctx,
+            transform,
+            false,
+        );
+    }
+}
+
+/// Draw the page, and return whether it has to be drawn again because the shortcuts of an opaque
+/// target were used for something that turned out not to be drawn onto an opaque target.
+fn render_page<'a>(
+    page: &'a Page<'a>,
+    cache: &RenderCache<'a>,
+    interpreter_settings: &InterpreterSettings,
+    render_settings: &RenderSettings,
+    ctx: &mut RenderContext,
+    transform: Affine,
+    opaque_target: bool,
+) -> bool {
     let target = Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64);
     let mut state = Context::new(
         transform,
@@ -325,6 +395,7 @@ pub fn render_into<'a>(
 
     let global = GlobalState::new(cache, render_settings);
     let mut device = Renderer::new(ctx, &global);
+    device.opaque_target = opaque_target;
     let crop_box = page.intersected_crop_box().to_kurbo();
     let [a, b, c, d, _, _] = transform.as_coeffs();
     let axis_aligned = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
@@ -343,6 +414,8 @@ pub fn render_into<'a>(
     if clip_crop_box {
         device.pop_clip();
     }
+
+    device.batched_glyphs && device.blend_seen
 }
 
 #[doc(hidden)]
