@@ -1,7 +1,10 @@
-//! Thin `wasm-bindgen` exports for `quire-engine`.
+//! Thin `wasm-bindgen` exports for the complete `quire-engine` PDF engine.
 
 use wasm_bindgen::prelude::*;
 
+use crate::annots::{ImageStamp, NewAnnotation, TextStamp, annotations_to_json};
+use crate::forms::form_fields_to_json;
+use crate::ops::{Metadata, SaveOptions, metadata_to_json, outline_to_json, search_matches_to_json};
 use crate::text::text_items_to_json;
 use crate::{Document, EngineError, RenderedPage};
 
@@ -76,5 +79,371 @@ impl WasmDocument {
     pub fn text_json(&self, page: usize) -> Result<String, JsValue> {
         let items = self.inner.text(page).map_err(to_js_err)?;
         Ok(text_items_to_json(&items))
+    }
+
+    #[wasm_bindgen(js_name = metadataJson)]
+    pub fn metadata_json(&self) -> String {
+        metadata_to_json(&self.inner.metadata())
+    }
+
+    #[wasm_bindgen(js_name = outlineJson)]
+    pub fn outline_json(&self) -> String {
+        outline_to_json(&self.inner.outline())
+    }
+
+    #[wasm_bindgen(js_name = searchJson)]
+    pub fn search_json(&self, query: &str, case_sensitive: bool) -> Result<String, JsValue> {
+        let hits = self
+            .inner
+            .search(query, case_sensitive)
+            .map_err(to_js_err)?;
+        Ok(search_matches_to_json(&hits))
+    }
+
+    #[wasm_bindgen(js_name = formFieldsJson)]
+    pub fn form_fields_json(&self) -> String {
+        form_fields_to_json(&self.inner.form_fields())
+    }
+
+    #[wasm_bindgen(js_name = annotationsJson)]
+    pub fn annotations_json(&self, page: usize) -> Result<String, JsValue> {
+        let annots = self.inner.annotations(page).map_err(to_js_err)?;
+        Ok(annotations_to_json(&annots))
+    }
+
+    pub fn save(&self, compress: bool) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .save(SaveOptions { compress })
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = extractPages)]
+    pub fn extract_pages(&self, pages: &[u32], compress: bool) -> Result<Vec<u8>, JsValue> {
+        let sel: Vec<usize> = pages.iter().map(|&p| p as usize).collect();
+        Document::merge(&[(&self.inner, Some(&sel))], SaveOptions { compress }).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = rotatePages)]
+    pub fn rotate_pages(
+        &self,
+        pages: &[u32],
+        degrees: &[i32],
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        if pages.len() != degrees.len() {
+            return Err(to_js_err(EngineError::InvalidArgument(
+                "pages and degrees lengths must match".to_string(),
+            )));
+        }
+        let rots: Vec<(usize, i32)> = pages
+            .iter()
+            .zip(degrees.iter())
+            .map(|(&p, &d)| (p as usize, d))
+            .collect();
+        self.inner
+            .rotate_pages(&rots, SaveOptions { compress })
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = cropPage)]
+    pub fn crop_page(
+        &self,
+        page: usize,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .crop_page(page, [x, y, w, h], SaveOptions { compress })
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = insertBlankPage)]
+    pub fn insert_blank_page(
+        &self,
+        at: usize,
+        width: f32,
+        height: f32,
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .insert_blank_page(at, width, height, SaveOptions { compress })
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = setMetadata)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_metadata(
+        &self,
+        title: Option<String>,
+        author: Option<String>,
+        subject: Option<String>,
+        keywords: Option<String>,
+        creator: Option<String>,
+        producer: Option<String>,
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let meta = Metadata {
+            title,
+            author,
+            subject,
+            keywords,
+            creator,
+            producer,
+        };
+        self.inner
+            .set_metadata(&meta, SaveOptions { compress })
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = fillForm)]
+    pub fn fill_form(
+        &self,
+        names: Vec<String>,
+        values: Vec<String>,
+        flatten: bool,
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        if names.len() != values.len() {
+            return Err(to_js_err(EngineError::InvalidArgument(
+                "names and values lengths must match".to_string(),
+            )));
+        }
+        let pairs: Vec<(String, String)> = names.into_iter().zip(values).collect();
+        self.inner
+            .fill_form(&pairs, flatten, SaveOptions { compress })
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = deleteAnnotation)]
+    pub fn delete_annotation(
+        &self,
+        page: usize,
+        annot_index: usize,
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .delete_annotation(page, annot_index, SaveOptions { compress })
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = stampText)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn stamp_text(
+        &self,
+        page: usize,
+        text: String,
+        x: f32,
+        y: f32,
+        size: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let stamp = TextStamp {
+            text,
+            x,
+            y,
+            size,
+            color: [r, g, b],
+        };
+        self.inner
+            .stamp_text(page, &stamp, SaveOptions { compress })
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = stampImage)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn stamp_image(
+        &self,
+        page: usize,
+        bytes: &[u8],
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let stamp = ImageStamp {
+            bytes: bytes.to_vec(),
+            x,
+            y,
+            w,
+            h,
+        };
+        self.inner
+            .stamp_image(page, &stamp, SaveOptions { compress })
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = redact)]
+    pub fn redact(
+        &self,
+        pages: &[u32],
+        rects_flat: &[f32],
+        r: f32,
+        g: f32,
+        b: f32,
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        if rects_flat.len() != pages.len() * 4 {
+            return Err(to_js_err(EngineError::InvalidArgument(
+                "rects_flat must have length pages.length * 4".to_string(),
+            )));
+        }
+        let mut by_page: std::collections::BTreeMap<usize, Vec<[f32; 4]>> =
+            std::collections::BTreeMap::new();
+        for (i, &p) in pages.iter().enumerate() {
+            let base = i * 4;
+            by_page.entry(p as usize).or_default().push([
+                rects_flat[base],
+                rects_flat[base + 1],
+                rects_flat[base + 2],
+                rects_flat[base + 3],
+            ]);
+        }
+        let list: Vec<(usize, Vec<[f32; 4]>)> = by_page.into_iter().collect();
+        self.inner
+            .redact(&list, [r, g, b], SaveOptions { compress })
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = addSimpleAnnotation)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_simple_annotation(
+        &self,
+        page: usize,
+        kind: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        text: Option<String>,
+        size: f32,
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let annot = match kind {
+            "highlight" => NewAnnotation::Highlight {
+                rect: [x, y, w, h],
+                color: [r, g, b],
+                contents: text,
+            },
+            "underline" => NewAnnotation::Underline {
+                rect: [x, y, w, h],
+                color: [r, g, b],
+                contents: text,
+            },
+            "strikeout" => NewAnnotation::StrikeOut {
+                rect: [x, y, w, h],
+                color: [r, g, b],
+                contents: text,
+            },
+            "note" => NewAnnotation::Note {
+                x,
+                y,
+                contents: text.unwrap_or_default(),
+                color: [r, g, b],
+            },
+            "square" | "rect" => NewAnnotation::Square {
+                rect: [x, y, w, h],
+                color: [r, g, b],
+                border_width: size,
+            },
+            "freetext" => NewAnnotation::FreeText {
+                rect: [x, y, w, h],
+                text: text.unwrap_or_default(),
+                font_size: size,
+                color: [r, g, b],
+            },
+            other => {
+                return Err(to_js_err(EngineError::InvalidArgument(format!(
+                    "unsupported annotation kind: {other}"
+                ))));
+            }
+        };
+        self.inner
+            .add_annotations(page, &[annot], SaveOptions { compress })
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = addInkAnnotation)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_ink_annotation(
+        &self,
+        page: usize,
+        stroke_lengths: &[u32],
+        points_flat: &[f32],
+        r: f32,
+        g: f32,
+        b: f32,
+        width: f32,
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let mut strokes = Vec::with_capacity(stroke_lengths.len());
+        let mut cursor = 0usize;
+        for &len in stroke_lengths {
+            let needed = (len as usize) * 2;
+            if cursor + needed > points_flat.len() {
+                return Err(to_js_err(EngineError::InvalidArgument(
+                    "ink points_flat shorter than stroke_lengths".to_string(),
+                )));
+            }
+            let mut pts = Vec::with_capacity(len as usize);
+            for i in 0..(len as usize) {
+                pts.push([points_flat[cursor + i * 2], points_flat[cursor + i * 2 + 1]]);
+            }
+            cursor += needed;
+            strokes.push(pts);
+        }
+        let annot = NewAnnotation::Ink {
+            strokes,
+            color: [r, g, b],
+            width,
+        };
+        self.inner
+            .add_annotations(page, &[annot], SaveOptions { compress })
+            .map_err(to_js_err)
+    }
+}
+
+/// Multi-document merge builder so JS can merge arbitrary documents without re-parsing.
+#[wasm_bindgen]
+pub struct WasmMerger {
+    docs: Vec<(Document, Option<Vec<usize>>)>,
+}
+
+#[wasm_bindgen]
+impl WasmMerger {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> WasmMerger {
+        WasmMerger { docs: Vec::new() }
+    }
+
+    #[wasm_bindgen(js_name = addBytes)]
+    pub fn add_bytes(
+        &mut self,
+        data: &[u8],
+        password: Option<String>,
+        pages: Option<Vec<u32>>,
+    ) -> Result<(), JsValue> {
+        let doc = Document::open(data.to_vec(), password.as_deref()).map_err(to_js_err)?;
+        let sel = pages.map(|v| v.into_iter().map(|p| p as usize).collect());
+        self.docs.push((doc, sel));
+        Ok(())
+    }
+
+    pub fn finish(&self, compress: bool) -> Result<Vec<u8>, JsValue> {
+        let refs: Vec<(&Document, Option<&[usize]>)> = self
+            .docs
+            .iter()
+            .map(|(d, sel)| (d, sel.as_deref()))
+            .collect();
+        Document::merge(&refs, SaveOptions { compress }).map_err(to_js_err)
     }
 }

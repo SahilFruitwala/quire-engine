@@ -1,4 +1,4 @@
-import { init, open } from "./index.js";
+import { init, merge, open } from "./index.js";
 
 const docs = new Map();
 let nextDocId = 1;
@@ -7,6 +7,16 @@ let ready = null;
 async function ensureReady() {
   if (!ready) ready = init();
   await ready;
+}
+
+function requireDoc(docId) {
+  const doc = docs.get(docId);
+  if (!doc) throw new Error(`Unknown document id: ${docId}`);
+  return doc;
+}
+
+function replyBytes(id, bytes) {
+  self.postMessage({ id, ok: true, result: bytes }, [bytes.buffer]);
 }
 
 self.addEventListener("message", async (event) => {
@@ -21,28 +31,103 @@ self.addEventListener("message", async (event) => {
         self.postMessage({ id, ok: true, result: { docId: assignedId, pageCount: doc.pageCount } });
         break;
       }
+      case "merge": {
+        replyBytes(id, merge(payload.inputs, payload.options));
+        break;
+      }
       case "pageSize": {
-        const doc = docs.get(docId);
-        if (!doc) throw new Error(`Unknown document id: ${docId}`);
-        const size = doc.pageSize(payload.page);
-        self.postMessage({ id, ok: true, result: size });
+        self.postMessage({ id, ok: true, result: requireDoc(docId).pageSize(payload.page) });
         break;
       }
       case "render": {
-        const doc = docs.get(docId);
-        if (!doc) throw new Error(`Unknown document id: ${docId}`);
-        const rendered = doc.render(payload.page, payload.dpi);
-        self.postMessage(
-          { id, ok: true, result: rendered },
-          [rendered.data.buffer],
-        );
+        const rendered = requireDoc(docId).render(payload.page, payload.dpi);
+        self.postMessage({ id, ok: true, result: rendered }, [rendered.data.buffer]);
         break;
       }
       case "text": {
-        const doc = docs.get(docId);
-        if (!doc) throw new Error(`Unknown document id: ${docId}`);
-        const items = doc.text(payload.page);
-        self.postMessage({ id, ok: true, result: items });
+        self.postMessage({ id, ok: true, result: requireDoc(docId).text(payload.page) });
+        break;
+      }
+      case "metadata": {
+        self.postMessage({ id, ok: true, result: requireDoc(docId).metadata() });
+        break;
+      }
+      case "outline": {
+        self.postMessage({ id, ok: true, result: requireDoc(docId).outline() });
+        break;
+      }
+      case "search": {
+        self.postMessage({
+          id,
+          ok: true,
+          result: requireDoc(docId).search(payload.query, payload.options),
+        });
+        break;
+      }
+      case "formFields": {
+        self.postMessage({ id, ok: true, result: requireDoc(docId).formFields() });
+        break;
+      }
+      case "annotations": {
+        self.postMessage({ id, ok: true, result: requireDoc(docId).annotations(payload.page) });
+        break;
+      }
+      case "save": {
+        replyBytes(id, requireDoc(docId).save(payload?.options));
+        break;
+      }
+      case "extractPages": {
+        replyBytes(id, requireDoc(docId).extractPages(payload.pages, payload.options));
+        break;
+      }
+      case "deletePages": {
+        replyBytes(id, requireDoc(docId).deletePages(payload.pages, payload.options));
+        break;
+      }
+      case "rotatePages": {
+        replyBytes(id, requireDoc(docId).rotatePages(payload.rotations, payload.options));
+        break;
+      }
+      case "cropPage": {
+        replyBytes(id, requireDoc(docId).cropPage(payload.page, payload.rect, payload.options));
+        break;
+      }
+      case "insertBlankPage": {
+        replyBytes(
+          id,
+          requireDoc(docId).insertBlankPage(payload.at, payload.width, payload.height, payload.options),
+        );
+        break;
+      }
+      case "setMetadata": {
+        replyBytes(id, requireDoc(docId).setMetadata(payload.meta, payload.options));
+        break;
+      }
+      case "fillForm": {
+        replyBytes(id, requireDoc(docId).fillForm(payload.values, payload.options));
+        break;
+      }
+      case "addAnnotation": {
+        replyBytes(id, requireDoc(docId).addAnnotation(payload.page, payload.annot, payload.options));
+        break;
+      }
+      case "deleteAnnotation": {
+        replyBytes(
+          id,
+          requireDoc(docId).deleteAnnotation(payload.page, payload.annotIndex, payload.options),
+        );
+        break;
+      }
+      case "stampText": {
+        replyBytes(id, requireDoc(docId).stampText(payload.page, payload.stamp, payload.options));
+        break;
+      }
+      case "stampImage": {
+        replyBytes(id, requireDoc(docId).stampImage(payload.page, payload.stamp, payload.options));
+        break;
+      }
+      case "redact": {
+        replyBytes(id, requireDoc(docId).redact(payload.redactions, payload.options));
         break;
       }
       case "free": {

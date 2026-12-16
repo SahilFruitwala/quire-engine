@@ -1,7 +1,7 @@
 import { QuireEngineError } from "./index.js";
 
 /**
- * Lightweight Web Worker client for `quire-engine` (e.g. thumbnail rendering off the main thread).
+ * Off-main-thread Web Worker client for `quire-engine`.
  */
 export class EngineWorkerClient {
   #worker;
@@ -36,14 +36,43 @@ export class EngineWorkerClient {
       pageSize: (page) => this.#call("pageSize", docId, { page }),
       render: (page, dpi = 150) => this.#call("render", docId, { page, dpi }),
       text: (page) => this.#call("text", docId, { page }),
+      metadata: () => this.#call("metadata", docId, null),
+      outline: () => this.#call("outline", docId, null),
+      search: (query, opts) => this.#call("search", docId, { query, options: opts }),
+      formFields: () => this.#call("formFields", docId, null),
+      annotations: (page) => this.#call("annotations", docId, { page }),
+      save: (opts) => this.#call("save", docId, { options: opts }),
+      extractPages: (pages, opts) => this.#call("extractPages", docId, { pages, options: opts }),
+      reorderPages: (order, opts) => this.#call("extractPages", docId, { pages: order, options: opts }),
+      deletePages: (pages, opts) => this.#call("deletePages", docId, { pages, options: opts }),
+      rotatePages: (rotations, opts) => this.#call("rotatePages", docId, { rotations, options: opts }),
+      cropPage: (page, rect, opts) => this.#call("cropPage", docId, { page, rect, options: opts }),
+      insertBlankPage: (at, width, height, opts) =>
+        this.#call("insertBlankPage", docId, { at, width, height, options: opts }),
+      setMetadata: (meta, opts) => this.#call("setMetadata", docId, { meta, options: opts }),
+      fillForm: (values, opts) => this.#call("fillForm", docId, { values, options: opts }),
+      addAnnotation: (page, annot, opts) =>
+        this.#call("addAnnotation", docId, { page, annot, options: opts }),
+      deleteAnnotation: (page, annotIndex, opts) =>
+        this.#call("deleteAnnotation", docId, { page, annotIndex, options: opts }),
+      stampText: (page, stamp, opts) =>
+        this.#call("stampText", docId, { page, stamp, options: opts }),
+      stampImage: (page, stamp, opts) =>
+        this.#call("stampImage", docId, { page, stamp, options: opts }),
+      redact: (redactions, opts) =>
+        this.#call("redact", docId, { redactions, options: opts }),
       free: () => this.#call("free", docId, null),
     };
+  }
+
+  merge(inputs, options) {
+    return this.#call("merge", null, { inputs, options });
   }
 
   terminate() {
     this.#worker.terminate();
     for (const { reject } of this.#pending.values()) {
-      reject(new Error("EngineWorkerClient terminated"));
+      reject(new QuireEngineError("internal", "EngineWorkerClient terminated"));
     }
     this.#pending.clear();
   }

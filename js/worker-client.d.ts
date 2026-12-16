@@ -1,15 +1,51 @@
-import type { OpenOptions, PageSize, RenderedPage, TextItem } from "./index.d.ts";
+import type {
+  AnnotationInfo,
+  FormField,
+  ImageStamp,
+  MergeInput,
+  Metadata,
+  NewAnnotation,
+  OpenOptions,
+  OutlineItem,
+  PageRedaction,
+  PageSize,
+  RenderedPage,
+  SaveOptions,
+  SearchMatch,
+  TextItem,
+  TextStamp,
+} from "./index.d.ts";
 
 export interface WorkerDocumentHandle {
   readonly pageCount: number;
   pageSize(page: number): Promise<PageSize>;
   render(page: number, dpi?: number): Promise<RenderedPage>;
   text(page: number): Promise<TextItem[]>;
+  metadata(): Promise<Metadata>;
+  outline(): Promise<OutlineItem[]>;
+  search(query: string, options?: { caseSensitive?: boolean }): Promise<SearchMatch[]>;
+  formFields(): Promise<FormField[]>;
+  annotations(page: number): Promise<AnnotationInfo[]>;
+  save(options?: SaveOptions): Promise<Uint8Array>;
+  extractPages(pages: number[], options?: SaveOptions): Promise<Uint8Array>;
+  reorderPages(order: number[], options?: SaveOptions): Promise<Uint8Array>;
+  deletePages(pagesToDelete: number[], options?: SaveOptions): Promise<Uint8Array>;
+  rotatePages(rotations: Array<{ page: number; degrees: number }>, options?: SaveOptions): Promise<Uint8Array>;
+  cropPage(page: number, rect: [number, number, number, number], options?: SaveOptions): Promise<Uint8Array>;
+  insertBlankPage(at: number, width: number, height: number, options?: SaveOptions): Promise<Uint8Array>;
+  setMetadata(meta: Partial<Metadata>, options?: SaveOptions): Promise<Uint8Array>;
+  fillForm(values: Record<string, string>, options?: SaveOptions & { flatten?: boolean }): Promise<Uint8Array>;
+  addAnnotation(page: number, annot: NewAnnotation, options?: SaveOptions): Promise<Uint8Array>;
+  deleteAnnotation(page: number, annotIndex: number, options?: SaveOptions): Promise<Uint8Array>;
+  stampText(page: number, stamp: TextStamp, options?: SaveOptions): Promise<Uint8Array>;
+  stampImage(page: number, stamp: ImageStamp, options?: SaveOptions): Promise<Uint8Array>;
+  redact(redactions: PageRedaction[], options?: SaveOptions & { color?: [number, number, number] }): Promise<Uint8Array>;
   free(): Promise<void>;
 }
 
 export declare class EngineWorkerClient {
   constructor(workerUrl?: string | URL);
   open(data: Uint8Array | ArrayBuffer, options?: OpenOptions): Promise<WorkerDocumentHandle>;
+  merge(inputs: MergeInput[], options?: SaveOptions): Promise<Uint8Array>;
   terminate(): void;
 }

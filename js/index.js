@@ -1,4 +1,4 @@
-import initWasm, { WasmDocument } from "./quire_engine.js";
+import initWasm, { WasmDocument, WasmMerger } from "./quire_engine.js";
 
 let initialized = false;
 let initPromise = null;
@@ -52,7 +52,7 @@ function toBytes(data) {
   if (ArrayBuffer.isView(data)) {
     return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   }
-  throw new QuireEngineError("invalid-argument", "open() expects a Uint8Array or ArrayBuffer");
+  throw new QuireEngineError("invalid-argument", "expected a Uint8Array or ArrayBuffer");
 }
 
 export class EngineDocument {
@@ -74,10 +74,7 @@ export class EngineDocument {
     return this.#assertOpen().pageCount;
   }
 
-  /**
-   * Upright page size in PDF points (1 pt = 1/72 in) for 0-based `page`.
-   * @returns {{ width: number, height: number }}
-   */
+  /** Upright page size in PDF points (1 pt = 1/72 in) for 0-based `page`. */
   pageSize(page) {
     try {
       const dims = this.#assertOpen().pageSize(page);
@@ -87,10 +84,7 @@ export class EngineDocument {
     }
   }
 
-  /**
-   * Render 0-based `page` at `dpi` (default 150) to straight RGBA8 pixels.
-   * @returns {{ width: number, height: number, data: Uint8Array }}
-   */
+  /** Render 0-based `page` at `dpi` (default 150) to straight RGBA8 pixels. */
   render(page, dpi = 150) {
     let rendered;
     try {
@@ -108,14 +102,277 @@ export class EngineDocument {
     }
   }
 
-  /**
-   * Extract positioned text runs for 0-based `page` in upright page points (top-left origin).
-   * @returns {Array<{ str: string, x: number, y: number, w: number, h: number }>}
-   */
+  /** Extract positioned text runs for 0-based `page` in upright page points (top-left origin). */
   text(page) {
     try {
-      const json = this.#assertOpen().textJson(page);
-      return JSON.parse(json);
+      return JSON.parse(this.#assertOpen().textJson(page));
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /** Read `/Info` metadata. */
+  metadata() {
+    return JSON.parse(this.#assertOpen().metadataJson());
+  }
+
+  /** Read `/Outlines` bookmark tree. */
+  outline() {
+    return JSON.parse(this.#assertOpen().outlineJson());
+  }
+
+  /** Document-wide text search returning `{ page, str, x, y, w, h }[]`. */
+  search(query, options) {
+    try {
+      return JSON.parse(this.#assertOpen().searchJson(query, Boolean(options?.caseSensitive)));
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /** List AcroForm fields. */
+  formFields() {
+    return JSON.parse(this.#assertOpen().formFieldsJson());
+  }
+
+  /** List annotations on 0-based `page`. */
+  annotations(page) {
+    try {
+      return JSON.parse(this.#assertOpen().annotationsJson(page));
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /** Save / rewrite PDF cleanly (optionally with lossless Flate compression). */
+  save(options) {
+    try {
+      return this.#assertOpen().save(Boolean(options?.compress));
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /** Extract or reorder 0-based `pages` into a new PDF. */
+  extractPages(pages, options) {
+    try {
+      return this.#assertOpen().extractPages(Uint32Array.from(pages), Boolean(options?.compress));
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /** Reorder pages according to 0-based `order` into a new PDF. */
+  reorderPages(order, options) {
+    return this.extractPages(order, options);
+  }
+
+  /** Delete 0-based `pages` and return a new PDF. */
+  deletePages(pagesToDelete, options) {
+    const drop = new Set(pagesToDelete);
+    const keep = [];
+    const total = this.pageCount;
+    for (let i = 0; i < total; i++) {
+      if (!drop.has(i)) keep.push(i);
+    }
+    return this.extractPages(keep, options);
+  }
+
+  /** Rotate pages (`Array<{ page: number, degrees: number }>`) and return a new PDF. */
+  rotatePages(rotations, options) {
+    const pages = new Uint32Array(rotations.length);
+    const degrees = new Int32Array(rotations.length);
+    for (let i = 0; i < rotations.length; i++) {
+      pages[i] = rotations[i].page;
+      degrees[i] = rotations[i].degrees;
+    }
+    try {
+      return this.#assertOpen().rotatePages(pages, degrees, Boolean(options?.compress));
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /** Crop 0-based `page` to upright top-left `[x, y, w, h]` points and return a new PDF. */
+  cropPage(page, rect, options) {
+    try {
+      return this.#assertOpen().cropPage(
+        page,
+        rect[0],
+        rect[1],
+        rect[2],
+        rect[3],
+        Boolean(options?.compress),
+      );
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /** Insert a blank page of `width x height` points at 0-based index `at`. */
+  insertBlankPage(at, width, height, options) {
+    try {
+      return this.#assertOpen().insertBlankPage(at, width, height, Boolean(options?.compress));
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /** Update `/Info` metadata and return a new PDF. */
+  setMetadata(meta, options) {
+    try {
+      return this.#assertOpen().setMetadata(
+        meta?.title ?? undefined,
+        meta?.author ?? undefined,
+        meta?.subject ?? undefined,
+        meta?.keywords ?? undefined,
+        meta?.creator ?? undefined,
+        meta?.producer ?? undefined,
+        Boolean(options?.compress),
+      );
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /** Fill AcroForm fields (`Record<string, string>`), optionally flattening them into page content. */
+  fillForm(values, options) {
+    const entries = Object.entries(values ?? {});
+    const names = entries.map(([k]) => k);
+    const vals = entries.map(([, v]) => String(v));
+    try {
+      return this.#assertOpen().fillForm(
+        names,
+        vals,
+        Boolean(options?.flatten),
+        Boolean(options?.compress),
+      );
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /** Add an annotation (`highlight`, `underline`, `strikeout`, `note`, `square`, `freetext`, or `ink`) to `page`. */
+  addAnnotation(page, annot, options) {
+    const compress = Boolean(options?.compress);
+    const [r, g, b] = annot.color ?? [1, 0.85, 0];
+    try {
+      if (annot.kind === "ink") {
+        const strokes = annot.strokes ?? [];
+        const lengths = new Uint32Array(strokes.length);
+        let totalPts = 0;
+        for (let i = 0; i < strokes.length; i++) {
+          lengths[i] = strokes[i].length;
+          totalPts += strokes[i].length;
+        }
+        const flat = new Float32Array(totalPts * 2);
+        let offset = 0;
+        for (const stroke of strokes) {
+          for (const [px, py] of stroke) {
+            flat[offset++] = px;
+            flat[offset++] = py;
+          }
+        }
+        return this.#assertOpen().addInkAnnotation(
+          page,
+          lengths,
+          flat,
+          r,
+          g,
+          b,
+          annot.width ?? 2,
+          compress,
+        );
+      }
+      const [x, y, w, h] = annot.rect ?? [annot.x ?? 0, annot.y ?? 0, 20, 20];
+      return this.#assertOpen().addSimpleAnnotation(
+        page,
+        annot.kind,
+        x,
+        y,
+        w,
+        h,
+        r,
+        g,
+        b,
+        annot.text ?? annot.contents ?? undefined,
+        annot.fontSize ?? annot.borderWidth ?? 12,
+        compress,
+      );
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /** Delete annotation at `annotIndex` on 0-based `page`. */
+  deleteAnnotation(page, annotIndex, options) {
+    try {
+      return this.#assertOpen().deleteAnnotation(page, annotIndex, Boolean(options?.compress));
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /** Draw a text stamp directly onto 0-based `page`. */
+  stampText(page, stamp, options) {
+    const [r, g, b] = stamp.color ?? [0, 0, 0];
+    try {
+      return this.#assertOpen().stampText(
+        page,
+        stamp.text,
+        stamp.x,
+        stamp.y,
+        stamp.size ?? 12,
+        r,
+        g,
+        b,
+        Boolean(options?.compress),
+      );
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /** Embed a JPEG or PNG image onto 0-based `page` at upright `[x, y, w, h]`. */
+  stampImage(page, stamp, options) {
+    try {
+      return this.#assertOpen().stampImage(
+        page,
+        toBytes(stamp.bytes),
+        stamp.x,
+        stamp.y,
+        stamp.w,
+        stamp.h,
+        Boolean(options?.compress),
+      );
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /**
+   * Truly redact rectangular regions on one or more pages (strips underlying text + paints opaque boxes).
+   * @param {Array<{ page: number, rects: Array<[number, number, number, number]> }>} redactions
+   */
+  redact(redactions, options) {
+    const pageList = [];
+    const rectList = [];
+    for (const entry of redactions) {
+      for (const rect of entry.rects) {
+        pageList.push(entry.page);
+        rectList.push(rect[0], rect[1], rect[2], rect[3]);
+      }
+    }
+    const [r, g, b] = options?.color ?? [0, 0, 0];
+    try {
+      return this.#assertOpen().redact(
+        Uint32Array.from(pageList),
+        Float32Array.from(rectList),
+        r,
+        g,
+        b,
+        Boolean(options?.compress),
+      );
     } catch (err) {
       throw wrapWasmError(err);
     }
@@ -150,5 +407,33 @@ export function open(data, options) {
     return new EngineDocument(new WasmDocument(bytes, password));
   } catch (err) {
     throw wrapWasmError(err);
+  }
+}
+
+/**
+ * Merge pages from multiple PDF byte buffers into a single clean PDF.
+ * @param {Array<Uint8Array | ArrayBuffer | { data: Uint8Array | ArrayBuffer, password?: string, pages?: number[] }>} inputs
+ * @param {{ compress?: boolean }} [options]
+ * @returns {Uint8Array}
+ */
+export function merge(inputs, options) {
+  if (!initialized) {
+    throw new QuireEngineError("not-initialized", "quire-engine is not initialized; call await init() first");
+  }
+  const merger = new WasmMerger();
+  try {
+    for (const item of inputs) {
+      if (item instanceof Uint8Array || item instanceof ArrayBuffer || ArrayBuffer.isView(item)) {
+        merger.addBytes(toBytes(item), undefined, undefined);
+      } else {
+        const pages = item.pages ? Uint32Array.from(item.pages) : undefined;
+        merger.addBytes(toBytes(item.data), item.password ?? undefined, pages);
+      }
+    }
+    return merger.finish(Boolean(options?.compress));
+  } catch (err) {
+    throw wrapWasmError(err);
+  } finally {
+    merger.free();
   }
 }

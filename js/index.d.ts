@@ -18,6 +18,10 @@ export interface OpenOptions {
   password?: string;
 }
 
+export interface SaveOptions {
+  compress?: boolean;
+}
+
 export interface PageSize {
   width: number;
   height: number;
@@ -38,14 +42,101 @@ export interface TextItem {
   h: number;
 }
 
+export interface Metadata {
+  title: string | null;
+  author: string | null;
+  subject: string | null;
+  keywords: string | null;
+  creator: string | null;
+  producer: string | null;
+}
+
+export interface OutlineItem {
+  title: string;
+  page: number | null;
+  children: OutlineItem[];
+}
+
+export interface SearchMatch extends TextItem {
+  page: number;
+}
+
+export interface FormField {
+  name: string;
+  kind: "text" | "checkbox" | "radio" | "button" | "choice" | "signature" | "unknown";
+  value: string;
+  page: number | null;
+  rect: [number, number, number, number] | null;
+  readOnly: boolean;
+}
+
+export interface AnnotationInfo {
+  kind: string;
+  rect: [number, number, number, number];
+  contents: string;
+}
+
+export type NewAnnotation =
+  | { kind: "highlight" | "underline" | "strikeout"; rect: [number, number, number, number]; color?: [number, number, number]; contents?: string }
+  | { kind: "note"; x: number; y: number; contents: string; color?: [number, number, number] }
+  | { kind: "square" | "rect"; rect: [number, number, number, number]; color?: [number, number, number]; borderWidth?: number }
+  | { kind: "freetext"; rect: [number, number, number, number]; text: string; fontSize?: number; color?: [number, number, number] }
+  | { kind: "ink"; strokes: Array<Array<[number, number]>>; color?: [number, number, number]; width?: number };
+
+export interface TextStamp {
+  text: string;
+  x: number;
+  y: number;
+  size?: number;
+  color?: [number, number, number];
+}
+
+export interface ImageStamp {
+  bytes: Uint8Array | ArrayBuffer;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface PageRedaction {
+  page: number;
+  rects: Array<[number, number, number, number]>;
+}
+
+export type MergeInput =
+  | Uint8Array
+  | ArrayBuffer
+  | { data: Uint8Array | ArrayBuffer; password?: string; pages?: number[] };
+
 export declare class EngineDocument {
   readonly pageCount: number;
   pageSize(page: number): PageSize;
   render(page: number, dpi?: number): RenderedPage;
   text(page: number): TextItem[];
+  metadata(): Metadata;
+  outline(): OutlineItem[];
+  search(query: string, options?: { caseSensitive?: boolean }): SearchMatch[];
+  formFields(): FormField[];
+  annotations(page: number): AnnotationInfo[];
+  save(options?: SaveOptions): Uint8Array;
+  extractPages(pages: number[], options?: SaveOptions): Uint8Array;
+  reorderPages(order: number[], options?: SaveOptions): Uint8Array;
+  deletePages(pagesToDelete: number[], options?: SaveOptions): Uint8Array;
+  rotatePages(rotations: Array<{ page: number; degrees: number }>, options?: SaveOptions): Uint8Array;
+  cropPage(page: number, rect: [number, number, number, number], options?: SaveOptions): Uint8Array;
+  insertBlankPage(at: number, width: number, height: number, options?: SaveOptions): Uint8Array;
+  setMetadata(meta: Partial<Metadata>, options?: SaveOptions): Uint8Array;
+  fillForm(values: Record<string, string>, options?: SaveOptions & { flatten?: boolean }): Uint8Array;
+  addAnnotation(page: number, annot: NewAnnotation, options?: SaveOptions): Uint8Array;
+  deleteAnnotation(page: number, annotIndex: number, options?: SaveOptions): Uint8Array;
+  stampText(page: number, stamp: TextStamp, options?: SaveOptions): Uint8Array;
+  stampImage(page: number, stamp: ImageStamp, options?: SaveOptions): Uint8Array;
+  redact(redactions: PageRedaction[], options?: SaveOptions & { color?: [number, number, number] }): Uint8Array;
   free(): void;
   [Symbol.dispose](): void;
 }
 
 export declare function init(input?: RequestInfo | URL | Response | BufferSource | WebAssembly.Module): Promise<void>;
 export declare function open(data: Uint8Array | ArrayBuffer, options?: OpenOptions): EngineDocument;
+export declare function merge(inputs: MergeInput[], options?: SaveOptions): Uint8Array;

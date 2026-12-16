@@ -358,7 +358,7 @@ fn sanitize_f32(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
-fn write_json_escaped(s: &str, out: &mut String) {
+pub(crate) fn write_json_escaped(s: &str, out: &mut String) {
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),

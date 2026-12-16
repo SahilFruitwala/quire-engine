@@ -2,7 +2,12 @@
 
 //! Minimal hayro-backed PDF engine: `open`, `pageCount`/`pageSize`, `render`, `text`.
 
+pub mod annots;
+pub mod forms;
+pub mod ops;
+pub mod redact;
 pub mod text;
+pub mod writer;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
@@ -17,6 +22,9 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
+pub use annots::{AnnotationInfo, ImageStamp, NewAnnotation, TextStamp};
+pub use forms::FormField;
+pub use ops::{Metadata, OutlineItem, SaveOptions, SearchMatch};
 pub use text::TextItem;
 
 /// Maximum rendered dimension in pixels per axis to prevent OOM in WASM linear memory.
@@ -176,6 +184,143 @@ impl Document {
     pub fn text(&self, page_index: usize) -> Result<Vec<TextItem>, EngineError> {
         let page = self.get_page(page_index)?;
         Ok(text::extract_page_text(page))
+    }
+
+    /// Read `/Info` metadata.
+    pub fn metadata(&self) -> Metadata {
+        ops::read_metadata(&self.pdf)
+    }
+
+    /// Read `/Outlines` bookmark tree with resolved 0-based page indices.
+    pub fn outline(&self) -> Vec<OutlineItem> {
+        ops::read_outline(&self.pdf)
+    }
+
+    /// Search across all pages for `query`.
+    pub fn search(&self, query: &str, case_sensitive: bool) -> Result<Vec<SearchMatch>, EngineError> {
+        ops::search_document(self, query, case_sensitive)
+    }
+
+    /// Save / rewrite document cleanly (optionally with lossless Flate compression & GC).
+    pub fn save(&self, opts: SaveOptions) -> Result<Vec<u8>, EngineError> {
+        ops::save_document(self, opts)
+    }
+
+    /// Merge, split, extract, reorder, or delete pages from one or more documents.
+    pub fn merge(
+        inputs: &[(&Document, Option<&[usize]>)],
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        ops::merge_documents(inputs, opts)
+    }
+
+    /// Rotate selected 0-based pages by multiples of 90 degrees.
+    pub fn rotate_pages(
+        &self,
+        rotations: &[(usize, i32)],
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        ops::rotate_pages(self, rotations, opts)
+    }
+
+    /// Crop a single 0-based page using upright top-left `[x, y, w, h]` points.
+    pub fn crop_page(
+        &self,
+        page_index: usize,
+        rect: [f32; 4],
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        ops::crop_page(self, page_index, rect, opts)
+    }
+
+    /// Insert a blank page at 0-based index `at` (`0..=page_count`).
+    pub fn insert_blank_page(
+        &self,
+        at: usize,
+        width: f32,
+        height: f32,
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        ops::insert_blank_page(self, at, width, height, opts)
+    }
+
+    /// Update `/Info` metadata and return new PDF bytes.
+    pub fn set_metadata(&self, meta: &Metadata, opts: SaveOptions) -> Result<Vec<u8>, EngineError> {
+        ops::set_metadata(self, meta, opts)
+    }
+
+    /// Read AcroForm fields.
+    pub fn form_fields(&self) -> Vec<FormField> {
+        forms::read_form_fields(&self.pdf)
+    }
+
+    /// Fill AcroForm fields (optionally flattening them into page content).
+    pub fn fill_form(
+        &self,
+        values: &[(String, String)],
+        flatten: bool,
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        forms::fill_form(self, values, flatten, opts)
+    }
+
+    /// Read annotations on a 0-based page.
+    pub fn annotations(&self, page_index: usize) -> Result<Vec<AnnotationInfo>, EngineError> {
+        annots::read_annotations(self, page_index)
+    }
+
+    /// Add annotations to a 0-based page.
+    pub fn add_annotations(
+        &self,
+        page_index: usize,
+        new_annots: &[NewAnnotation],
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        annots::add_annotations(self, page_index, new_annots, opts)
+    }
+
+    /// Delete annotation at `annot_index` on a 0-based page.
+    pub fn delete_annotation(
+        &self,
+        page_index: usize,
+        annot_index: usize,
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        annots::delete_annotation(self, page_index, annot_index, opts)
+    }
+
+    /// Draw a text stamp directly onto a 0-based page.
+    pub fn stamp_text(
+        &self,
+        page_index: usize,
+        stamp: &TextStamp,
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        annots::stamp_text(self, page_index, stamp, opts)
+    }
+
+    /// Embed a JPEG or PNG image onto a 0-based page.
+    pub fn stamp_image(
+        &self,
+        page_index: usize,
+        stamp: &ImageStamp,
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        annots::stamp_image(self, page_index, stamp, opts)
+    }
+
+    /// Truly redact rectangular regions on one or more pages (strips underlying text + paints boxes).
+    pub fn redact(
+        &self,
+        redactions: &[(usize, Vec<[f32; 4]>)],
+        color: [f32; 3],
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        redact::redact_pages(self, redactions, color, opts)
+    }
+
+    pub(crate) fn pdf(&self) -> &Pdf {
+        &self.pdf
     }
 
     fn get_page(&self, page_index: usize) -> Result<&hayro::hayro_syntax::page::Page<'_>, EngineError> {
