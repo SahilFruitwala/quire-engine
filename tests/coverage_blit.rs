@@ -102,6 +102,11 @@ fn cases(height: f64) -> Vec<Case> {
             origin: (3.0, 2.0),
             rect: Rect::new(0.0, 0.0, w, height),
         },
+        // Tile-aligned, so that whole spans lie inside the map (no clamped column).
+        Case {
+            origin: (8.0, 4.0),
+            rect: Rect::new(0.0, 0.0, w, height),
+        },
         // Per-pixel alphas from fractional edges.
         Case {
             origin: (5.0, 1.0),

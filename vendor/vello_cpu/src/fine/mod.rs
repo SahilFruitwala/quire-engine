@@ -487,6 +487,17 @@ pub struct CoverageSpan<'a> {
 }
 
 impl CoverageSpan<'_> {
+    /// The four map rows sampled by `columns` columns, from the first one sampled, if no column
+    /// is clamped.
+    #[inline(always)]
+    pub(crate) fn rows_in_bounds(&self, columns: usize) -> Option<[&[u8]; 4]> {
+        let start = usize::try_from(self.start).ok()?;
+        if start + columns > self.width {
+            return None;
+        }
+        Some(self.rows.map(|row| &self.data[row + start..row + start + columns]))
+    }
+
     /// The coverage of the four pixels of column `i`, top to bottom.
     #[inline(always)]
     pub(crate) fn column(&self, i: usize) -> [u8; 4] {
