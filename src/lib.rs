@@ -206,10 +206,10 @@ impl Document {
         }
 
         let page = self.get_page(page_index)?;
-        let scale = (dpi / 72.0) * page_user_unit(page);
+        let user_unit = page_user_unit(page);
         let (base_w, base_h) = page.render_dimensions();
-        let target_w = (base_w * scale) as u32;
-        let target_h = (base_h * scale) as u32;
+        let target_w = pixel_extent(base_w, user_unit, dpi);
+        let target_h = pixel_extent(base_h, user_unit, dpi);
 
         if target_w == 0 || target_h == 0 {
             return Err(EngineError::InvalidArgument(format!(
@@ -629,6 +629,21 @@ impl Document {
 }
 
 /// Read a page's `/UserUnit` scale factor (default `1.0` per PDF 1.6+).
+/// Pixel count for a page extent of `points` (already rotated) at `dpi`.
+///
+/// Computed in f64 as `points * user_unit * dpi / 72` (multiply before dividing, so exact products
+/// such as 792 * 150 / 72 = 1650 stay exact), then floored after a tiny tolerance. Flooring keeps the
+/// rule of earlier versions (a partial pixel at the edge is cropped, never stretched; the drawing
+/// transform is still exactly `dpi / 72`), and the tolerance stops float error from turning an
+/// exact integer such as 1649.99999 into 1649. Saturates at `u32::MAX` for absurd inputs.
+pub(crate) fn pixel_extent(points: f32, user_unit: f32, dpi: f32) -> u32 {
+    let exact = f64::from(points) * f64::from(user_unit) * f64::from(dpi) / 72.0;
+    if !exact.is_finite() || exact <= 0.0 {
+        return 0;
+    }
+    (exact + 1e-6 * exact.max(1.0)).floor() as u32
+}
+
 pub(crate) fn page_user_unit(page: &hayro::hayro_syntax::page::Page<'_>) -> f32 {
     page.raw()
         .get::<f32>(b"UserUnit")
