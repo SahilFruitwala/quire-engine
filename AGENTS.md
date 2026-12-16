@@ -15,6 +15,39 @@ Both build the WASM package themselves. While iterating, `cargo test` is the fas
 2. **Before you say you are done**, run `npm run check` again. Report what passed and what failed, including failures that were already there.
 3. **For performance work**, also run `npm run check:perf` and report the numbers. Changes under about 10% are noise.
 
+## Running validation and tests in a sandbox
+
+If your shell is sandboxed (no network, or writes limited to the workspace), the same commands apply. Once dependencies are cached, the build, `cargo test` and `npm test` need no network and write only inside the repo and the temp directory.
+
+**Needs network, once, before the sandbox is locked down** (or ask the user to run these):
+
+```sh
+rustup target add wasm32-unknown-unknown
+```
+
+```sh
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+```
+
+```sh
+cargo fetch
+```
+
+**Then, offline:**
+
+| To validate | Command |
+| --- | --- |
+| Rust changes, while iterating | `CARGO_NET_OFFLINE=true cargo test` |
+| Everything, before you say you are done | `CARGO_NET_OFFLINE=true npm run check` |
+
+**When something fails or is missing:**
+
+- `no matching package named ... found` in offline mode means the crate cache is empty. It is not a code problem. Run `cargo fetch` with network access, or ask the user to. Do not edit `Cargo.toml` or `Cargo.lock` to get past it.
+- `Operation not permitted`, or a blocked path or host, is the sandbox. Request the specific access through your harness, or report the command as not run. Do not disable the sandbox, and do not change code, tests or scripts to work around it.
+- The external evals live outside the repo, so a sandbox often cannot reach them. **`npm run check` prints `SKIPPED` and still ends with `All checks passed.`** Read the output for `SKIPPED`, and report that the evals and the output snapshot did not run. Do not go looking for them or copy them into the workspace; the holdout rules below still apply.
+- Two font tests skip when `/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf` is absent (always, on macOS). That is expected; mention it if you touched font embedding.
+- Do not report `npm run check:perf` numbers from a container, VM or CPU-limited sandbox as a before/after result. They are not comparable to the stored baseline. Ask the user to run it on the host.
+
 ## Reading the results
 
 - **External evals** print the area and the behaviour that is broken, for example `10. Metadata: a partial update changes only the given keys`. Reproduce it yourself, fix the cause in the engine, and add a regression test in `tests/` or `test/`.
