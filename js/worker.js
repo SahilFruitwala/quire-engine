@@ -169,6 +169,10 @@ self.addEventListener("message", async (event) => {
         replyBytes(id, requireDoc(docId).removeAttachment(payload.name, payload.options));
         break;
       }
+      case "encrypt": {
+        replyBytes(id, requireDoc(docId).encrypt(payload.encryptOptions, payload.options));
+        break;
+      }
       case "free": {
         const doc = docs.get(docId);
         if (doc) {

@@ -132,6 +132,19 @@ export interface AddAttachmentOptions extends SaveOptions {
   description?: string;
 }
 
+export interface EncryptPermissions {
+  print?: boolean;
+  modify?: boolean;
+  copy?: boolean;
+  annotate?: boolean;
+}
+
+export interface EncryptOptions {
+  userPassword?: string;
+  ownerPassword?: string;
+  permissions?: EncryptPermissions;
+}
+
 export type MergeInput =
   | Uint8Array
   | ArrayBuffer
@@ -169,6 +182,7 @@ export declare class EngineDocument {
   attachmentBytes(name: string): Uint8Array;
   addAttachment(name: string, data: Uint8Array | ArrayBuffer, options?: AddAttachmentOptions): Uint8Array;
   removeAttachment(name: string, options?: SaveOptions): Uint8Array;
+  encrypt(encryptOptions: EncryptOptions, options?: SaveOptions): Uint8Array;
   free(): void;
   [Symbol.dispose](): void;
 }

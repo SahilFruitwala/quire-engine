@@ -4,6 +4,7 @@
 
 pub mod annots;
 pub mod attachments;
+pub mod encrypt;
 pub mod forms;
 pub mod labels;
 pub mod ops;
@@ -26,6 +27,7 @@ use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
 pub use annots::{AnnotationInfo, ImageStamp, NewAnnotation, TextStamp};
 pub use attachments::AttachmentInfo;
+pub use encrypt::{EncryptOptions, Permissions};
 pub use forms::FormField;
 pub use labels::{PageLabelRange, PageLabelStyle};
 pub use ops::{Metadata, OutlineItem, SaveOptions, SearchMatch};
@@ -222,6 +224,15 @@ impl Document {
     /// Save / rewrite document cleanly (optionally with lossless Flate compression & GC).
     pub fn save(&self, opts: SaveOptions) -> Result<Vec<u8>, EngineError> {
         ops::save_document(self, opts)
+    }
+
+    /// Save / rewrite document encrypted with AES-128 (Standard Security Handler V=4/R=4).
+    pub fn encrypt(
+        &self,
+        encrypt: &EncryptOptions,
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        ops::encrypt_document(self, encrypt, opts)
     }
 
     /// Merge, split, extract, reorder, or delete pages from one or more documents.

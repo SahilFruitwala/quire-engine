@@ -275,6 +275,7 @@ fn rewrite_with_attachments(
         CatalogExtras {
             page_labels_override: None,
             embedded_files_override: Some(ef_tree_obj),
+            encrypt: None,
         },
         opts,
     )

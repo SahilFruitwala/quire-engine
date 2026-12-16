@@ -542,13 +542,15 @@ fn build_resources_dict(
     PdfObj::Dict(pairs)
 }
 
-/// Optional overrides for catalog-level trees (`/PageLabels`, `/Names /EmbeddedFiles`).
+/// Optional overrides for catalog-level trees (`/PageLabels`, `/Names /EmbeddedFiles`) and encryption.
 #[derive(Default)]
-pub(crate) struct CatalogExtras {
+pub(crate) struct CatalogExtras<'a> {
     /// `Some(Some(obj))` replaces `/PageLabels`, `Some(None)` removes it, `None` preserves source.
     pub page_labels_override: Option<Option<PdfObj>>,
     /// `Some(Some(obj))` replaces `/Names /EmbeddedFiles`, `Some(None)` removes it, `None` preserves source.
     pub embedded_files_override: Option<Option<PdfObj>>,
+    /// Optional AES-128 encryption configuration.
+    pub encrypt: Option<&'a crate::encrypt::EncryptOptions>,
 }
 
 /// Finalize a modified single-document PDF while preserving `/Outlines`, `/AcroForm`,
@@ -586,7 +588,7 @@ pub(crate) fn finalize_single_doc_with_extras(
     metadata: &Metadata,
     outline_override: Option<&[OutlineItem]>,
     outline_shift: Option<usize>,
-    extras: CatalogExtras,
+    extras: CatalogExtras<'_>,
     opts: SaveOptions,
 ) -> Result<Vec<u8>, EngineError> {
     let pages_root = builder.build_page_tree(page_ids);
@@ -700,7 +702,7 @@ pub(crate) fn finalize_single_doc_with_extras(
 
     let catalog_id = builder.add(PdfObj::Dict(catalog));
     let info_id = build_info_dict(builder, metadata);
-    builder.write_pdf(catalog_id, info_id, opts.compress)
+    builder.write_pdf_encrypted(catalog_id, info_id, opts.compress, extras.encrypt)
 }
 
 fn shift_outline_pages(items: &mut [OutlineItem], at: usize) {
@@ -806,6 +808,38 @@ pub fn save_document(doc: &Document, opts: SaveOptions) -> Result<Vec<u8>, Engin
         &meta,
         None,
         None,
+        opts,
+    )
+}
+
+/// Rewrite/save a single document encrypted with AES-128 (V=4/R=4).
+pub fn encrypt_document(
+    doc: &Document,
+    encrypt: &crate::encrypt::EncryptOptions,
+    opts: SaveOptions,
+) -> Result<Vec<u8>, EngineError> {
+    let pdf = doc.pdf();
+    let pages = pdf.pages();
+    let mut builder = PdfBuilder::new();
+    let mut id_map = HashMap::new();
+    let mut page_ids = Vec::with_capacity(pages.len());
+    for page in pages.iter() {
+        page_ids.push(graft_page(&mut builder, pdf.xref(), page, &mut id_map));
+    }
+    let meta = read_metadata(pdf);
+    finalize_single_doc_with_extras(
+        &mut builder,
+        pdf,
+        &page_ids,
+        &mut id_map,
+        &meta,
+        None,
+        None,
+        CatalogExtras {
+            page_labels_override: None,
+            embedded_files_override: None,
+            encrypt: Some(encrypt),
+        },
         opts,
     )
 }

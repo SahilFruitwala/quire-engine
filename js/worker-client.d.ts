@@ -2,6 +2,7 @@ import type {
   AddAttachmentOptions,
   AnnotationInfo,
   AttachmentInfo,
+  EncryptOptions,
   FormField,
   ImageStamp,
   MergeInput,
@@ -52,6 +53,7 @@ export interface WorkerDocumentHandle {
   attachmentBytes(name: string): Promise<Uint8Array>;
   addAttachment(name: string, data: Uint8Array | ArrayBuffer, options?: AddAttachmentOptions): Promise<Uint8Array>;
   removeAttachment(name: string, options?: SaveOptions): Promise<Uint8Array>;
+  encrypt(encryptOptions: EncryptOptions, options?: SaveOptions): Promise<Uint8Array>;
   free(): Promise<void>;
 }
 

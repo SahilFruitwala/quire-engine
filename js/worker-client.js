@@ -72,6 +72,8 @@ export class EngineWorkerClient {
         this.#call("addAttachment", docId, { name, data, options: opts }),
       removeAttachment: (name, opts) =>
         this.#call("removeAttachment", docId, { name, options: opts }),
+      encrypt: (encryptOptions, opts) =>
+        this.#call("encrypt", docId, { encryptOptions, options: opts }),
       free: () => this.#call("free", docId, null),
     };
   }

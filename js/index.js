@@ -503,6 +503,29 @@ export class EngineDocument {
     }
   }
 
+  /**
+   * Save the document encrypted with AES-128 (Standard Security Handler V=4/R=4).
+   * @param {{ userPassword?: string, ownerPassword?: string, permissions?: { print?: boolean, modify?: boolean, copy?: boolean, annotate?: boolean } }} encryptOptions
+   * @param {{ compress?: boolean }} [saveOptions]
+   * @returns {Uint8Array}
+   */
+  encrypt(encryptOptions, saveOptions) {
+    const perms = encryptOptions?.permissions ?? {};
+    try {
+      return this.#assertOpen().encrypt(
+        encryptOptions?.userPassword ?? "",
+        encryptOptions?.ownerPassword ?? "",
+        perms.print ?? true,
+        perms.modify ?? true,
+        perms.copy ?? true,
+        perms.annotate ?? true,
+        Boolean(saveOptions?.compress),
+      );
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
   /** Release WASM memory owned by this document. */
   free() {
     if (this.#handle) {

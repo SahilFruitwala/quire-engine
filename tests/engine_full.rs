@@ -784,3 +784,92 @@ fn embedded_file_attachments_round_trip() {
     assert_eq!(d3.attachments()[0].name, "a.bin");
     assert!(d3.attachment_bytes("notes.txt").is_err());
 }
+
+#[test]
+fn encrypt_aes128_user_and_owner_passwords() {
+    use quire_engine::{EncryptOptions, EngineError, Permissions};
+
+    let blank = Document::create_blank(300.0, 200.0).expect("blank");
+    let d0 = Document::open(blank, None).expect("open");
+    let stamped = d0
+        .stamp_text(
+            0,
+            &TextStamp {
+                text: "Secret Encrypted Payload".to_string(),
+                x: 36.0,
+                y: 80.0,
+                size: 16.0,
+                color: [0.0, 0.0, 0.0],
+                opacity: 1.0,
+                rotation: 0.0,
+            },
+            SaveOptions::default(),
+        )
+        .expect("stamp");
+    let d1 = Document::open(stamped, None).expect("open stamped");
+    let with_meta = d1
+        .set_metadata(
+            &Metadata {
+                title: Some("Top Secret".to_string()),
+                ..Default::default()
+            },
+            SaveOptions::default(),
+        )
+        .expect("set_metadata");
+    let d2 = Document::open(with_meta, None).expect("open with_meta");
+
+    let enc_bytes = d2
+        .encrypt(
+            &EncryptOptions {
+                user_password: "user123".to_string(),
+                owner_password: "owner456".to_string(),
+                permissions: Permissions {
+                    print: false,
+                    modify: false,
+                    copy: false,
+                    annotate: true,
+                },
+            },
+            SaveOptions { compress: true },
+        )
+        .expect("encrypt");
+
+    // Plaintext must not appear in encrypted bytes
+    assert!(
+        !String::from_utf8_lossy(&enc_bytes).contains("Secret Encrypted Payload"),
+        "encrypted PDF must not contain plaintext content"
+    );
+
+    // No password and wrong password must fail with EngineError::Password
+    assert!(matches!(
+        Document::open(enc_bytes.clone(), None),
+        Err(EngineError::Password)
+    ));
+    assert!(matches!(
+        Document::open(enc_bytes.clone(), Some("wrong")),
+        Err(EngineError::Password)
+    ));
+
+    // User password opens and decrypts text + metadata
+    let opened_user = Document::open(enc_bytes.clone(), Some("user123")).expect("open user");
+    assert_eq!(opened_user.page_count(), 1);
+    assert_eq!(opened_user.metadata().title.as_deref(), Some("Top Secret"));
+    assert_eq!(
+        opened_user
+            .search("Secret Encrypted Payload", true)
+            .expect("search")
+            .len(),
+        1
+    );
+
+    // Owner password also opens and decrypts text + metadata
+    let opened_owner = Document::open(enc_bytes, Some("owner456")).expect("open owner");
+    assert_eq!(opened_owner.metadata().title.as_deref(), Some("Top Secret"));
+    assert_eq!(
+        opened_owner
+            .search("Secret Encrypted Payload", true)
+            .expect("search")
+            .len(),
+        1
+    );
+}

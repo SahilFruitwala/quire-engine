@@ -294,6 +294,7 @@ pub fn set_page_labels(
         CatalogExtras {
             page_labels_override: Some(labels_obj),
             embedded_files_override: None,
+            encrypt: None,
         },
         opts,
     )

@@ -219,4 +219,48 @@ describe("quire-engine WASM E2E", () => {
       doc.free();
     }
   });
+
+  it("encrypts PDFs with AES-128 user/owner passwords and permissions", () => {
+    const blank = createBlank(300, 200);
+    const d0 = open(blank);
+    let stampedBytes;
+    try {
+      stampedBytes = d0.stampText(0, { text: "Confidential Text", x: 36, y: 80, size: 16 });
+    } finally {
+      d0.free();
+    }
+    const d1 = open(stampedBytes);
+    let encBytes;
+    try {
+      encBytes = d1.encrypt(
+        {
+          userPassword: "user",
+          ownerPassword: "owner",
+          permissions: { print: false, copy: false },
+        },
+        { compress: true },
+      );
+    } finally {
+      d1.free();
+    }
+
+    assert.throws(
+      () => open(encBytes),
+      (err) => err instanceof QuireEngineError && err.code === "password",
+    );
+    assert.throws(
+      () => open(encBytes, { password: "wrong" }),
+      (err) => err instanceof QuireEngineError && err.code === "password",
+    );
+
+    for (const pw of ["user", "owner"]) {
+      const opened = open(encBytes, { password: pw });
+      try {
+        assert.equal(opened.pageCount, 1);
+        assert.equal(opened.search("Confidential", { caseSensitive: true }).length, 1);
+      } finally {
+        opened.free();
+      }
+    }
+  });
 });

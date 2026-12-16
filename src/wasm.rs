@@ -517,6 +517,33 @@ impl WasmDocument {
             .remove_attachment(name, SaveOptions { compress })
             .map_err(to_js_err)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = encrypt)]
+    pub fn encrypt(
+        &self,
+        user_password: &str,
+        owner_password: &str,
+        allow_print: bool,
+        allow_modify: bool,
+        allow_copy: bool,
+        allow_annotate: bool,
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let opts = crate::EncryptOptions {
+            user_password: user_password.to_string(),
+            owner_password: owner_password.to_string(),
+            permissions: crate::Permissions {
+                print: allow_print,
+                modify: allow_modify,
+                copy: allow_copy,
+                annotate: allow_annotate,
+            },
+        };
+        self.inner
+            .encrypt(&opts, SaveOptions { compress })
+            .map_err(to_js_err)
+    }
 }
 
 /// Multi-document merge builder so JS can merge arbitrary documents without re-parsing.
