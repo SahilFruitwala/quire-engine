@@ -1,4 +1,4 @@
-import initWasm, { WasmDocument, WasmMerger } from "./quire_engine.js";
+import initWasm, { WasmDocument, WasmMerger, createBlankPdf } from "./quire_engine.js";
 
 let initialized = false;
 let initPromise = null;
@@ -235,6 +235,34 @@ export class EngineDocument {
     }
   }
 
+  /** Replace the `/Outlines` bookmark tree and return a new PDF. */
+  setOutline(items, options) {
+    const titles = [];
+    const pages = [];
+    const depths = [];
+    const walk = (nodes, depth) => {
+      for (const node of nodes ?? []) {
+        titles.push(String(node.title ?? ""));
+        pages.push(typeof node.page === "number" ? node.page : -1);
+        depths.push(depth);
+        if (Array.isArray(node.children) && node.children.length > 0) {
+          walk(node.children, depth + 1);
+        }
+      }
+    };
+    walk(items, 0);
+    try {
+      return this.#assertOpen().setOutline(
+        titles,
+        Int32Array.from(pages),
+        Uint32Array.from(depths),
+        Boolean(options?.compress),
+      );
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
   /** Fill AcroForm fields (`Record<string, string>`), optionally flattening them into page content. */
   fillForm(values, options) {
     const entries = Object.entries(values ?? {});
@@ -313,7 +341,7 @@ export class EngineDocument {
     }
   }
 
-  /** Draw a text stamp directly onto 0-based `page`. */
+  /** Draw a text stamp (or watermark) directly onto 0-based `page`. */
   stampText(page, stamp, options) {
     const [r, g, b] = stamp.color ?? [0, 0, 0];
     try {
@@ -326,6 +354,8 @@ export class EngineDocument {
         r,
         g,
         b,
+        stamp.opacity ?? 1,
+        stamp.rotation ?? 0,
         Boolean(options?.compress),
       );
     } catch (err) {
@@ -435,5 +465,22 @@ export function merge(inputs, options) {
     throw wrapWasmError(err);
   } finally {
     merger.free();
+  }
+}
+
+/**
+ * Create a brand-new single-page blank PDF of `width x height` points (default US Letter 612x792).
+ * @param {number} [width=612]
+ * @param {number} [height=792]
+ * @returns {Uint8Array}
+ */
+export function createBlank(width = 612, height = 792) {
+  if (!initialized) {
+    throw new QuireEngineError("not-initialized", "quire-engine is not initialized; call await init() first");
+  }
+  try {
+    return createBlankPdf(width, height);
+  } catch (err) {
+    throw wrapWasmError(err);
   }
 }

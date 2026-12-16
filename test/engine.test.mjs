@@ -1,0 +1,166 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { QuireEngineError, createBlank, merge, open } from "../pkg/node.js";
+
+describe("quire-engine WASM E2E", () => {
+  it("creates blank PDF, stamps text/watermark, searches, rotates, crops, and merges", () => {
+    const blankBytes = createBlank(400, 300);
+    assert.ok(blankBytes instanceof Uint8Array && blankBytes.length > 50);
+
+    const doc = open(blankBytes);
+    try {
+      assert.equal(doc.pageCount, 1);
+      const sz = doc.pageSize(0);
+      assert.ok(Math.abs(sz.width - 400) < 0.1);
+      assert.ok(Math.abs(sz.height - 300) < 0.1);
+
+      const stampedBytes = doc.stampText(0, {
+        text: "Hello Quire Engine",
+        x: 40,
+        y: 60,
+        size: 16,
+        color: [0.1, 0.2, 0.3],
+        opacity: 0.8,
+        rotation: 0,
+      });
+
+      const stamped = open(stampedBytes);
+      try {
+        const hits = stamped.search("Quire", { caseSensitive: true });
+        assert.equal(hits.length, 1);
+        assert.equal(hits[0].page, 0);
+        assert.equal(hits[0].str, "Quire");
+
+        const rendered = stamped.render(0, 72);
+        assert.equal(rendered.width, 400);
+        assert.equal(rendered.height, 300);
+        assert.equal(rendered.data.length, 400 * 300 * 4);
+
+        const mergedBytes = merge([stampedBytes, { data: blankBytes, pages: [0] }], {
+          compress: true,
+        });
+        const merged = open(mergedBytes);
+        try {
+          assert.equal(merged.pageCount, 2);
+
+          const outlineBytes = merged.setOutline([
+            {
+              title: "Cover",
+              page: 0,
+              children: [{ title: "Details", page: 0, children: [] }],
+            },
+            { title: "Appendix", page: 1, children: [] },
+          ]);
+
+          const withOutline = open(outlineBytes);
+          try {
+            const outline = withOutline.outline();
+            assert.equal(outline.length, 2);
+            assert.equal(outline[0].title, "Cover");
+            assert.equal(outline[0].children[0].title, "Details");
+            assert.equal(outline[1].page, 1);
+
+            const metaBytes = withOutline.setMetadata({
+              title: "WASM E2E",
+              author: "Quire",
+            });
+            const withMeta = open(metaBytes);
+            try {
+              assert.equal(withMeta.metadata().title, "WASM E2E");
+              // Outline must survive metadata update
+              assert.equal(withMeta.outline().length, 2);
+            } finally {
+              withMeta.free();
+            }
+          } finally {
+            withOutline.free();
+          }
+        } finally {
+          merged.free();
+        }
+      } finally {
+        stamped.free();
+      }
+    } finally {
+      doc.free();
+    }
+  });
+
+  it("adds/reads/deletes annotations and performs partial-line true redaction", () => {
+    const blank = createBlank(400, 300);
+    const d0 = open(blank);
+    let stampedBytes;
+    try {
+      stampedBytes = d0.stampText(0, {
+        text: "Keep SECRET Keep2",
+        x: 36,
+        y: 80,
+        size: 16,
+      });
+    } finally {
+      d0.free();
+    }
+
+    const d1 = open(stampedBytes);
+    try {
+      const withAnnotBytes = d1.addAnnotation(0, {
+        kind: "highlight",
+        rect: [36, 75, 100, 20],
+        color: [1, 0.9, 0],
+        contents: "Check this",
+      });
+      const d2 = open(withAnnotBytes);
+      try {
+        const annots = d2.annotations(0);
+        assert.equal(annots.length, 1);
+        assert.equal(annots[0].kind, "Highlight");
+        assert.equal(annots[0].contents, "Check this");
+        assert.equal(annots[0].uri, null);
+        assert.equal(annots[0].destPage, null);
+
+        const hits = d2.search("SECRET", { caseSensitive: true });
+        assert.equal(hits.length, 1);
+        const h = hits[0];
+
+        const redactedBytes = d2.redact(
+          [{ page: 0, rects: [[h.x, h.y, h.w, h.h]] }],
+          { color: [0, 0, 0], compress: false },
+        );
+        const d3 = open(redactedBytes);
+        try {
+          assert.equal(d3.search("SECRET", { caseSensitive: false }).length, 0);
+          const rawStr = new TextDecoder("latin1").decode(redactedBytes);
+          assert.ok(!rawStr.includes("SECRET"), "SECRET bytes must be stripped");
+          assert.equal(d3.search("Keep", { caseSensitive: true }).length, 2);
+        } finally {
+          d3.free();
+        }
+      } finally {
+        d2.free();
+      }
+    } finally {
+      d1.free();
+    }
+  });
+
+  it("surfaces typed QuireEngineError codes", () => {
+    assert.throws(
+      () => open(new Uint8Array([1, 2, 3, 4])),
+      (err) => err instanceof QuireEngineError && err.code === "invalid-pdf",
+    );
+
+    const doc = open(createBlank(200, 200));
+    try {
+      assert.throws(
+        () => doc.pageSize(5),
+        (err) => err instanceof QuireEngineError && err.code === "page-out-of-range",
+      );
+    } finally {
+      doc.free();
+    }
+    assert.throws(
+      () => doc.pageCount,
+      (err) => err instanceof QuireEngineError && err.code === "freed",
+    );
+  });
+});

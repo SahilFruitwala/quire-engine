@@ -7,9 +7,9 @@ pub mod forms;
 pub mod ops;
 pub mod redact;
 pub mod text;
-pub mod writer;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
+pub mod writer;
 
 use std::fmt;
 use std::sync::Arc;
@@ -115,6 +115,11 @@ impl Document {
         }
     }
 
+    /// Create a brand-new single-page blank PDF of `width x height` points.
+    pub fn create_blank(width: f32, height: f32) -> Result<Vec<u8>, EngineError> {
+        ops::create_blank_pdf(width, height)
+    }
+
     /// Number of pages in the document.
     pub fn page_count(&self) -> usize {
         self.pdf.pages().len()
@@ -197,7 +202,11 @@ impl Document {
     }
 
     /// Search across all pages for `query`.
-    pub fn search(&self, query: &str, case_sensitive: bool) -> Result<Vec<SearchMatch>, EngineError> {
+    pub fn search(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+    ) -> Result<Vec<SearchMatch>, EngineError> {
         ops::search_document(self, query, case_sensitive)
     }
 
@@ -247,6 +256,15 @@ impl Document {
     /// Update `/Info` metadata and return new PDF bytes.
     pub fn set_metadata(&self, meta: &Metadata, opts: SaveOptions) -> Result<Vec<u8>, EngineError> {
         ops::set_metadata(self, meta, opts)
+    }
+
+    /// Replace the `/Outlines` bookmark tree and return new PDF bytes.
+    pub fn set_outline(
+        &self,
+        items: &[OutlineItem],
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        ops::set_outline(self, items, opts)
     }
 
     /// Read AcroForm fields.
@@ -323,7 +341,10 @@ impl Document {
         &self.pdf
     }
 
-    fn get_page(&self, page_index: usize) -> Result<&hayro::hayro_syntax::page::Page<'_>, EngineError> {
+    fn get_page(
+        &self,
+        page_index: usize,
+    ) -> Result<&hayro::hayro_syntax::page::Page<'_>, EngineError> {
         let pages = self.pdf.pages();
         pages.get(page_index).ok_or(EngineError::PageOutOfRange {
             page: page_index,

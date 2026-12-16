@@ -1,4 +1,4 @@
-import { init, merge, open } from "./index.js";
+import { createBlank, init, merge, open } from "./index.js";
 
 const docs = new Map();
 let nextDocId = 1;
@@ -33,6 +33,10 @@ self.addEventListener("message", async (event) => {
       }
       case "merge": {
         replyBytes(id, merge(payload.inputs, payload.options));
+        break;
+      }
+      case "createBlank": {
+        replyBytes(id, createBlank(payload?.width, payload?.height));
         break;
       }
       case "pageSize": {
@@ -101,6 +105,10 @@ self.addEventListener("message", async (event) => {
       }
       case "setMetadata": {
         replyBytes(id, requireDoc(docId).setMetadata(payload.meta, payload.options));
+        break;
+      }
+      case "setOutline": {
+        replyBytes(id, requireDoc(docId).setOutline(payload.items, payload.options));
         break;
       }
       case "fillForm": {

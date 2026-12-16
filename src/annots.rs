@@ -4,15 +4,15 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::io::Cursor;
 
-use hayro::hayro_syntax::object::dict::keys::{ANNOTS, CONTENTS, RECT, SUBTYPE};
+use hayro::hayro_syntax::object::dict::keys::{A, ANNOTS, CONTENTS, RECT, S, SUBTYPE, URI};
 use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, Rect};
 
 use crate::forms::{
     add_page_xobjects, append_content_stream, escape_pdf_literal, pdf_rect_to_upright,
 };
 use crate::ops::{
-    SaveOptions, build_info_dict, decode_pdf_text, encode_pdf_text, graft_page, read_metadata,
-    upright_rect_to_pdf_box,
+    SaveOptions, build_page_id_map, collect_named_dests, decode_pdf_text, encode_pdf_text,
+    finalize_single_doc, graft_page, read_metadata, resolve_dest_page, upright_rect_to_pdf_box,
 };
 use crate::writer::{PdfBuilder, PdfObj};
 use crate::{Document, EngineError};
@@ -24,6 +24,10 @@ pub struct AnnotationInfo {
     /// Upright top-left bounding box `[x, y, w, h]` in page points.
     pub rect: [f32; 4],
     pub contents: String,
+    /// External URI target for `/Link` annotations with a `/URI` action, if present.
+    pub uri: Option<String>,
+    /// Resolved 0-based destination page index for internal `/Link` annotations, if present.
+    pub dest_page: Option<usize>,
 }
 
 /// Annotation to add onto a page (coordinates in upright page points, top-left origin).
@@ -69,7 +73,7 @@ pub enum NewAnnotation {
     },
 }
 
-/// Direct text stamp drawn onto a page's content stream.
+/// Direct text stamp (or watermark) drawn onto a page's content stream.
 #[derive(Debug, Clone)]
 pub struct TextStamp {
     pub text: String,
@@ -77,6 +81,24 @@ pub struct TextStamp {
     pub y: f32,
     pub size: f32,
     pub color: [f32; 3],
+    /// Opacity in `0.0..=1.0` (defaults to `1.0`).
+    pub opacity: f32,
+    /// Counter-clockwise rotation angle in degrees (defaults to `0.0`).
+    pub rotation: f32,
+}
+
+impl Default for TextStamp {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            x: 0.0,
+            y: 0.0,
+            size: 12.0,
+            color: [0.0, 0.0, 0.0],
+            opacity: 1.0,
+            rotation: 0.0,
+        }
+    }
 }
 
 /// Direct image stamp (JPEG or PNG) embedded as a PDF Image XObject on a page.
@@ -90,7 +112,10 @@ pub struct ImageStamp {
 }
 
 /// Read annotations on a 0-based page.
-pub fn read_annotations(doc: &Document, page_index: usize) -> Result<Vec<AnnotationInfo>, EngineError> {
+pub fn read_annotations(
+    doc: &Document,
+    page_index: usize,
+) -> Result<Vec<AnnotationInfo>, EngineError> {
     let pdf = doc.pdf();
     let pages = pdf.pages();
     let page = pages.get(page_index).ok_or(EngineError::PageOutOfRange {
@@ -101,6 +126,12 @@ pub fn read_annotations(doc: &Document, page_index: usize) -> Result<Vec<Annotat
     let Some(annots) = page.raw().get::<Array<'_>>(ANNOTS) else {
         return Ok(Vec::new());
     };
+
+    let page_id_map = build_page_id_map(pdf);
+    let named_dests = xref
+        .get::<Dict<'_>>(xref.root_id())
+        .map(|root| collect_named_dests(pdf, &root, &page_id_map))
+        .unwrap_or_default();
 
     let mut out = Vec::new();
     for item in annots.raw_iter() {
@@ -124,10 +155,22 @@ pub fn read_annotations(doc: &Document, page_index: usize) -> Result<Vec<Annotat
             .get::<hayro::hayro_syntax::object::String<'_>>(CONTENTS)
             .map(|s| decode_pdf_text(s.as_bytes()))
             .unwrap_or_default();
+        let uri = d.get::<Dict<'_>>(A).and_then(|action| {
+            if action.get::<Name<'_>>(S).as_deref() == Some(b"URI") {
+                action
+                    .get::<hayro::hayro_syntax::object::String<'_>>(URI)
+                    .map(|s| decode_pdf_text(s.as_bytes()))
+            } else {
+                None
+            }
+        });
+        let dest_page = resolve_dest_page(&d, &page_id_map, &named_dests);
         out.push(AnnotationInfo {
             kind,
             rect,
             contents,
+            uri,
+            dest_page,
         });
     }
     Ok(out)
@@ -195,13 +238,17 @@ pub fn add_annotations(
         page_ids.push(pid);
     }
 
-    let pages_root = builder.build_page_tree(&page_ids);
-    let catalog_id = builder.add(PdfObj::Dict(vec![
-        (b"Type".to_vec(), PdfObj::name(b"Catalog")),
-        (b"Pages".to_vec(), PdfObj::Ref(pages_root)),
-    ]));
-    let info_id = build_info_dict(&mut builder, &read_metadata(pdf));
-    builder.write_pdf(catalog_id, info_id, opts.compress)
+    let meta = read_metadata(pdf);
+    finalize_single_doc(
+        &mut builder,
+        pdf,
+        &page_ids,
+        &mut id_map,
+        &meta,
+        None,
+        None,
+        opts,
+    )
 }
 
 /// Delete annotation at `annot_index` on `page_index` and return new PDF bytes.
@@ -252,16 +299,20 @@ pub fn delete_annotation(
         page_ids.push(pid);
     }
 
-    let pages_root = builder.build_page_tree(&page_ids);
-    let catalog_id = builder.add(PdfObj::Dict(vec![
-        (b"Type".to_vec(), PdfObj::name(b"Catalog")),
-        (b"Pages".to_vec(), PdfObj::Ref(pages_root)),
-    ]));
-    let info_id = build_info_dict(&mut builder, &read_metadata(pdf));
-    builder.write_pdf(catalog_id, info_id, opts.compress)
+    let meta = read_metadata(pdf);
+    finalize_single_doc(
+        &mut builder,
+        pdf,
+        &page_ids,
+        &mut id_map,
+        &meta,
+        None,
+        None,
+        opts,
+    )
 }
 
-/// Draw a text stamp directly onto a page's content stream.
+/// Draw a text stamp (or watermark) directly onto a page's content stream.
 pub fn stamp_text(
     doc: &Document,
     page_index: usize,
@@ -271,6 +322,16 @@ pub fn stamp_text(
     if !stamp.size.is_finite() || stamp.size <= 0.0 {
         return Err(EngineError::InvalidArgument(
             "stamp text size must be finite and > 0".to_string(),
+        ));
+    }
+    if !stamp.opacity.is_finite() || !(0.0..=1.0).contains(&stamp.opacity) {
+        return Err(EngineError::InvalidArgument(
+            "stamp text opacity must be finite and in 0..=1".to_string(),
+        ));
+    }
+    if !stamp.rotation.is_finite() {
+        return Err(EngineError::InvalidArgument(
+            "stamp text rotation must be finite".to_string(),
         ));
     }
     let pdf = doc.pdf();
@@ -297,8 +358,10 @@ pub fn stamp_text(
         if idx == page_index {
             let cb = page.intersected_crop_box();
             let (base_w, base_h) = page.base_dimensions();
-            let pdf_box = upright_rect_to_pdf_box(
-                [stamp.x, stamp.y, 10.0, stamp.size],
+            let cm = upright_origin_cm(
+                f64::from(stamp.x),
+                f64::from(stamp.y),
+                f64::from(stamp.size),
                 cb.x0,
                 cb.y0,
                 f64::from(base_w),
@@ -307,9 +370,29 @@ pub fn stamp_text(
             );
             let [r, g, b] = stamp.color;
             let escaped = escape_pdf_literal(&stamp.text);
-            let ops = format!(
-                "q\n{r:.3} {g:.3} {b:.3} rg\nBT\n/QStampHelv {:.2} Tf\n{:.2} {:.2} Td\n({escaped}) Tj\nET\nQ\n",
-                stamp.size, pdf_box[0], pdf_box[1]
+
+            let mut ops = format!(
+                "q\n{:.4} {:.4} {:.4} {:.4} {:.2} {:.2} cm\n",
+                cm[0], cm[1], cm[2], cm[3], cm[4], cm[5]
+            );
+            if stamp.rotation.abs() > 1e-3 {
+                let rad = f64::from(stamp.rotation).to_radians();
+                let (sin, cos) = rad.sin_cos();
+                let _ = writeln!(ops, "{cos:.4} {sin:.4} {:.4} {cos:.4} 0 0 cm", -sin);
+            }
+            if stamp.opacity < 0.999 {
+                let gs_id = builder.add(PdfObj::Dict(vec![
+                    (b"Type".to_vec(), PdfObj::name(b"ExtGState")),
+                    (b"ca".to_vec(), PdfObj::Real(f64::from(stamp.opacity))),
+                    (b"CA".to_vec(), PdfObj::Real(f64::from(stamp.opacity))),
+                ]));
+                add_page_ext_gstate(&mut builder, pid, b"QStampGS", gs_id);
+                ops.push_str("/QStampGS gs\n");
+            }
+            let _ = write!(
+                ops,
+                "{r:.3} {g:.3} {b:.3} rg\nBT\n/QStampHelv {:.2} Tf\n0 0 Td\n({escaped}) Tj\nET\nQ\n",
+                stamp.size
             );
             let stream_id = builder.add_flate_stream(Vec::new(), ops.as_bytes());
             append_content_stream(&mut builder, pid, stream_id);
@@ -318,13 +401,17 @@ pub fn stamp_text(
         page_ids.push(pid);
     }
 
-    let pages_root = builder.build_page_tree(&page_ids);
-    let catalog_id = builder.add(PdfObj::Dict(vec![
-        (b"Type".to_vec(), PdfObj::name(b"Catalog")),
-        (b"Pages".to_vec(), PdfObj::Ref(pages_root)),
-    ]));
-    let info_id = build_info_dict(&mut builder, &read_metadata(pdf));
-    builder.write_pdf(catalog_id, info_id, opts.compress)
+    let meta = read_metadata(pdf);
+    finalize_single_doc(
+        &mut builder,
+        pdf,
+        &page_ids,
+        &mut id_map,
+        &meta,
+        None,
+        None,
+        opts,
+    )
 }
 
 /// Embed a JPEG or PNG image onto `page_index` at upright `[x, y, w, h]` points.
@@ -359,19 +446,19 @@ pub fn stamp_image(
         if idx == page_index {
             let cb = page.intersected_crop_box();
             let (base_w, base_h) = page.base_dimensions();
-            let pdf_box = upright_rect_to_pdf_box(
-                [stamp.x, stamp.y, stamp.w, stamp.h],
+            let cm = upright_origin_cm(
+                f64::from(stamp.x),
+                f64::from(stamp.y),
+                f64::from(stamp.h),
                 cb.x0,
                 cb.y0,
                 f64::from(base_w),
                 f64::from(base_h),
                 page.rotation(),
             );
-            let draw_w = (pdf_box[2] - pdf_box[0]).abs();
-            let draw_h = (pdf_box[3] - pdf_box[1]).abs();
             let ops = format!(
-                "q\n{draw_w:.2} 0 0 {draw_h:.2} {:.2} {:.2} cm\n/QStampImg Do\nQ\n",
-                pdf_box[0], pdf_box[1]
+                "q\n{:.4} {:.4} {:.4} {:.4} {:.2} {:.2} cm\n{:.2} 0 0 {:.2} 0 0 cm\n/QStampImg Do\nQ\n",
+                cm[0], cm[1], cm[2], cm[3], cm[4], cm[5], stamp.w, stamp.h
             );
             let stream_id = builder.add_flate_stream(Vec::new(), ops.as_bytes());
             append_content_stream(&mut builder, pid, stream_id);
@@ -384,21 +471,76 @@ pub fn stamp_image(
         page_ids.push(pid);
     }
 
-    let pages_root = builder.build_page_tree(&page_ids);
-    let catalog_id = builder.add(PdfObj::Dict(vec![
-        (b"Type".to_vec(), PdfObj::name(b"Catalog")),
-        (b"Pages".to_vec(), PdfObj::Ref(pages_root)),
-    ]));
-    let info_id = build_info_dict(&mut builder, &read_metadata(pdf));
-    builder.write_pdf(catalog_id, info_id, opts.compress)
+    let meta = read_metadata(pdf);
+    finalize_single_doc(
+        &mut builder,
+        pdf,
+        &page_ids,
+        &mut id_map,
+        &meta,
+        None,
+        None,
+        opts,
+    )
+}
+
+/// Affine matrix `[a, b, c, d, e, f]` mapping a local upright coordinate frame whose origin is
+/// at upright `(x, y + h)` (with `+X` right and `+Y` up) into unrotated PDF user space.
+#[allow(clippy::too_many_arguments)]
+fn upright_origin_cm(
+    x: f64,
+    y: f64,
+    h: f64,
+    cb_x0: f64,
+    cb_y0: f64,
+    base_w: f64,
+    base_h: f64,
+    rot: hayro::hayro_syntax::page::Rotation,
+) -> [f64; 6] {
+    use hayro::hayro_syntax::page::Rotation;
+    match rot {
+        Rotation::None => [1.0, 0.0, 0.0, 1.0, cb_x0 + x, cb_y0 + base_h - (y + h)],
+        Rotation::Horizontal => [0.0, 1.0, -1.0, 0.0, cb_x0 + y + h, cb_y0 + x],
+        Rotation::Flipped => [-1.0, 0.0, 0.0, -1.0, cb_x0 + base_w - x, cb_y0 + y + h],
+        Rotation::FlippedHorizontal => [
+            0.0,
+            -1.0,
+            1.0,
+            0.0,
+            cb_x0 + base_w - (y + h),
+            cb_y0 + base_h - x,
+        ],
+    }
+}
+
+fn add_page_ext_gstate(builder: &mut PdfBuilder, page_id: u32, name: &[u8], gs_id: u32) {
+    let res_obj = builder
+        .get(page_id)
+        .and_then(|p| p.dict_get(b"Resources"))
+        .and_then(|r| builder.resolve(r))
+        .cloned()
+        .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
+    let mut res = match res_obj {
+        PdfObj::Dict(d) => PdfObj::Dict(d),
+        _ => PdfObj::Dict(Vec::new()),
+    };
+    let mut gstates = res
+        .dict_get(b"ExtGState")
+        .and_then(|g| builder.resolve(g))
+        .cloned()
+        .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
+    gstates.dict_set(name, PdfObj::Ref(gs_id));
+    res.dict_set(b"ExtGState", gstates);
+    if let Some(pobj) = builder.get_mut(page_id) {
+        pobj.dict_set(b"Resources", res);
+    }
 }
 
 fn build_image_xobject(builder: &mut PdfBuilder, bytes: &[u8]) -> Result<u32, EngineError> {
     if bytes.starts_with(&[0xFF, 0xD8]) {
         // JPEG: parse SOF marker for dimensions and channels, embed raw DCTDecode stream.
-        let (w, h, comps) = parse_jpeg_dimensions(bytes).ok_or_else(|| {
-            EngineError::InvalidArgument("invalid JPEG image bytes".to_string())
-        })?;
+        let (w, h, comps) = parse_jpeg_dimensions(bytes)
+            .ok_or_else(|| EngineError::InvalidArgument("invalid JPEG image bytes".to_string()))?;
         let cs = match comps {
             1 => b"DeviceGray".as_slice(),
             4 => b"DeviceCMYK".as_slice(),
@@ -502,7 +644,18 @@ fn parse_jpeg_dimensions(data: &[u8]) -> Option<(u16, u16, u8)> {
         }
         if matches!(
             marker,
-            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+            0xC0 | 0xC1
+                | 0xC2
+                | 0xC3
+                | 0xC5
+                | 0xC6
+                | 0xC7
+                | 0xC9
+                | 0xCA
+                | 0xCB
+                | 0xCD
+                | 0xCE
+                | 0xCF
         ) && i + 9 < data.len()
         {
             let h = u16::from_be_bytes([data[i + 5], data[i + 6]]);
@@ -579,9 +732,15 @@ fn build_annotation_obj(
             let h = (b[3] - b[1]).abs().max(1.0);
             let [r, g, bl] = *color;
             let ap_ops = match subtype {
-                b"Highlight" => format!("q /GS0 gs {r:.3} {g:.3} {bl:.3} rg 0 0 {w:.2} {h:.2} re f Q\n"),
+                b"Highlight" => {
+                    format!("q /GS0 gs {r:.3} {g:.3} {bl:.3} rg 0 0 {w:.2} {h:.2} re f Q\n")
+                }
                 b"Underline" => format!("q {r:.3} {g:.3} {bl:.3} RG 1 w 0 1 m {w:.2} 1 l S Q\n"),
-                _ => format!("q {r:.3} {g:.3} {bl:.3} RG 1 w 0 {:.2} m {w:.2} {:.2} l S Q\n", h * 0.5, h * 0.5),
+                _ => format!(
+                    "q {r:.3} {g:.3} {bl:.3} RG 1 w 0 {:.2} m {w:.2} {:.2} l S Q\n",
+                    h * 0.5,
+                    h * 0.5
+                ),
             };
             let gs_id = builder.add(PdfObj::Dict(vec![
                 (b"Type".to_vec(), PdfObj::name(b"ExtGState")),
@@ -656,7 +815,8 @@ fn build_annotation_obj(
             contents,
             color,
         } => {
-            let b = upright_rect_to_pdf_box([*x, *y, 20.0, 20.0], cb_x0, cb_y0, base_w, base_h, rot);
+            let b =
+                upright_rect_to_pdf_box([*x, *y, 20.0, 20.0], cb_x0, cb_y0, base_w, base_h, rot);
             let [r, g, bl] = *color;
             builder.add(PdfObj::Dict(vec![
                 (b"Type".to_vec(), PdfObj::name(b"Annot")),
@@ -806,7 +966,14 @@ fn build_annotation_obj(
             for stroke in strokes {
                 let mut pts = Vec::new();
                 for &[sx, sy] in stroke {
-                    let b = upright_rect_to_pdf_box([sx, sy, 0.0, 0.0], cb_x0, cb_y0, base_w, base_h, rot);
+                    let b = upright_rect_to_pdf_box(
+                        [sx, sy, 0.0, 0.0],
+                        cb_x0,
+                        cb_y0,
+                        base_w,
+                        base_h,
+                        rot,
+                    );
                     let px = b[0];
                     let py = b[1];
                     min_x = min_x.min(px);
@@ -905,7 +1072,7 @@ fn build_annotation_obj(
 }
 
 pub fn annotations_to_json(annots: &[AnnotationInfo]) -> String {
-    let mut out = String::with_capacity(annots.len() * 64 + 2);
+    let mut out = String::with_capacity(annots.len() * 80 + 2);
     out.push('[');
     for (idx, a) in annots.iter().enumerate() {
         if idx > 0 {
@@ -919,7 +1086,23 @@ pub fn annotations_to_json(annots: &[AnnotationInfo]) -> String {
             a.rect[0], a.rect[1], a.rect[2], a.rect[3]
         );
         crate::text::write_json_escaped(&a.contents, &mut out);
-        out.push_str("\"}");
+        out.push_str("\",\"uri\":");
+        match &a.uri {
+            Some(u) => {
+                out.push('"');
+                crate::text::write_json_escaped(u, &mut out);
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"destPage\":");
+        match a.dest_page {
+            Some(p) => {
+                let _ = write!(out, "{p}");
+            }
+            None => out.push_str("null"),
+        }
+        out.push('}');
     }
     out.push(']');
     out

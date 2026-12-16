@@ -1,4 +1,6 @@
-use quire_engine::{Document, ImageStamp, Metadata, NewAnnotation, SaveOptions, TextStamp};
+use quire_engine::{
+    Document, ImageStamp, Metadata, NewAnnotation, OutlineItem, SaveOptions, TextStamp,
+};
 
 fn two_line_pdf() -> Vec<u8> {
     let mut pdf = Vec::new();
@@ -23,7 +25,9 @@ fn two_line_pdf() -> Vec<u8> {
         pdf.extend_from_slice(obj);
     }
     let xref_offset = pdf.len();
-    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
     for off in offsets {
         pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
@@ -151,6 +155,7 @@ fn annotations_stamps_and_true_redaction() {
                 y: 40.0,
                 size: 18.0,
                 color: [0.0, 0.6, 0.0],
+                ..Default::default()
             },
             SaveOptions::default(),
         )
@@ -165,7 +170,9 @@ fn annotations_stamps_and_true_redaction() {
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         let mut writer = enc.write_header().expect("png header");
-        writer.write_image_data(&[255, 0, 0, 255]).expect("png data");
+        writer
+            .write_image_data(&[255, 0, 0, 255])
+            .expect("png data");
     }
     let img_bytes = doc
         .stamp_image(
@@ -199,11 +206,414 @@ fn annotations_stamps_and_true_redaction() {
         .expect("redact");
     let redacted = Document::open(redacted_bytes.clone(), None).expect("reopen redacted");
     // "SECRET-SSN-999" must be completely gone from extracted text AND raw bytes!
-    assert!(redacted.search("SECRET", false).expect("search secret").is_empty());
+    assert!(
+        redacted
+            .search("SECRET", false)
+            .expect("search secret")
+            .is_empty()
+    );
     assert!(
         !redacted_bytes.windows(6).any(|w| w == b"SECRET"),
         "SECRET bytes still present in redacted PDF"
     );
     // "Public Line" must remain intact!
-    assert_eq!(redacted.search("Public", true).expect("search public").len(), 1);
+    assert_eq!(
+        redacted
+            .search("Public", true)
+            .expect("search public")
+            .len(),
+        1
+    );
+}
+
+fn build_pdf_from_objects(objects: &[Vec<u8>], root_id: usize) -> Vec<u8> {
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (idx, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root {root_id} 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+fn minimal_red_png() -> Vec<u8> {
+    let mut png_bytes = Vec::new();
+    let mut enc = png::Encoder::new(&mut png_bytes, 1, 1);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().expect("png header");
+    writer
+        .write_image_data(&[255, 0, 0, 255])
+        .expect("png data");
+    drop(writer);
+    png_bytes
+}
+
+#[test]
+fn forms_read_fill_and_flatten() {
+    // 1: Catalog (with inline /AcroForm to verify inline dict support!)
+    // 2: Pages
+    // 3: Page (400x300) with /Annots [4 5 7 8]
+    // 4: Text field widget "full_name"
+    // 5: Checkbox widget "agree"
+    // 6: Radio parent field "choice" (/Kids [7 8])
+    // 7: Radio kid widget /OptA
+    // 8: Radio kid widget /OptB
+    // 9: Dummy AP stream for OptA/OptB
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R 6 0 R] >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> /Annots [4 0 R 5 0 R 7 0 R 8 0 R] >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (full_name) /Rect [20 220 200 250] /P 3 0 R >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /Rect [20 160 50 190] /P 3 0 R /AS /Off >>".to_vec(),
+        b"<< /Type /Annot /FT /Btn /Ff 32768 /T (choice) /Kids [7 0 R 8 0 R] >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Widget /Parent 6 0 R /Rect [20 100 40 120] /P 3 0 R /AS /Off /AP << /N << /OptA 9 0 R /Off 9 0 R >> >> >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Widget /Parent 6 0 R /Rect [60 100 80 120] /P 3 0 R /AS /Off /AP << /N << /OptB 9 0 R /Off 9 0 R >> >> >>".to_vec(),
+        b"<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length 0 >>\nstream\n\nendstream".to_vec(),
+    ];
+    let pdf = build_pdf_from_objects(&objects, 1);
+    let doc = Document::open(pdf, None).expect("open form pdf");
+
+    let fields = doc.form_fields();
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[0].name, "full_name");
+    assert_eq!(fields[0].kind, "text");
+    assert_eq!(fields[1].name, "agree");
+    assert_eq!(fields[1].kind, "checkbox");
+    assert_eq!(fields[2].name, "choice");
+    assert_eq!(fields[2].kind, "radio");
+    // Radio parent has widgets in /Kids — page & rect must still resolve!
+    assert_eq!(fields[2].page, Some(0));
+    assert!(fields[2].rect.is_some());
+
+    // Interactive fill
+    let filled_bytes = doc
+        .fill_form(
+            &[
+                ("full_name".to_string(), "Alice Smith".to_string()),
+                ("agree".to_string(), "true".to_string()),
+                ("choice".to_string(), "OptB".to_string()),
+            ],
+            false,
+            SaveOptions::default(),
+        )
+        .expect("fill form");
+    let filled = Document::open(filled_bytes, None).expect("reopen filled");
+    let filled_fields = filled.form_fields();
+    assert_eq!(filled_fields[0].value, "Alice Smith");
+    assert_eq!(filled_fields[1].value, "Yes");
+    assert_eq!(filled_fields[2].value, "OptB");
+
+    // Flattened fill: text + checkbox checkmark baked into page content, /AcroForm & widgets removed
+    let flat_bytes = doc
+        .fill_form(
+            &[
+                ("full_name".to_string(), "Alice Smith".to_string()),
+                ("agree".to_string(), "true".to_string()),
+            ],
+            true,
+            SaveOptions { compress: true },
+        )
+        .expect("flatten form");
+    let flat = Document::open(flat_bytes, None).expect("reopen flattened");
+    assert!(flat.form_fields().is_empty());
+    assert!(flat.annotations(0).expect("annots").is_empty());
+    assert!(!flat.search("Alice Smith", true).expect("search").is_empty());
+
+    // Render flattened page at 72 DPI and verify dark checkmark pixels exist inside checkbox rect
+    // Checkbox PDF rect [20, 160, 50, 190] -> upright top-left [20, 110, 30, 30]
+    let rendered = flat.render(0, 72.0).expect("render flat");
+    let mut dark_pixels = 0usize;
+    for py in 110..140 {
+        for px in 20..50 {
+            let idx = (py * rendered.width as usize + px) * 4;
+            if rendered.rgba[idx] < 100
+                && rendered.rgba[idx + 1] < 100
+                && rendered.rgba[idx + 2] < 100
+            {
+                dark_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        dark_pixels > 10,
+        "expected flattened checkbox checkmark to render dark pixels, got {dark_pixels}"
+    );
+}
+
+#[test]
+fn outline_set_read_named_dests_and_preservation() {
+    let doc = Document::open(two_line_pdf(), None).expect("open");
+    let two_page_bytes =
+        Document::merge(&[(&doc, None), (&doc, None)], SaveOptions::default()).expect("merge");
+    let two_page = Document::open(two_page_bytes, None).expect("reopen 2p");
+
+    let outline = vec![
+        OutlineItem {
+            title: "Chapter 1".to_string(),
+            page: Some(0),
+            children: vec![OutlineItem {
+                title: "Section 1.1".to_string(),
+                page: Some(0),
+                children: Vec::new(),
+            }],
+        },
+        OutlineItem {
+            title: "Chapter 2".to_string(),
+            page: Some(1),
+            children: Vec::new(),
+        },
+    ];
+    let with_outline_bytes = two_page
+        .set_outline(&outline, SaveOptions::default())
+        .expect("set outline");
+    let with_outline = Document::open(with_outline_bytes, None).expect("reopen outline");
+    assert_eq!(with_outline.outline(), outline);
+
+    // Outlines must survive set_metadata and rotate_pages
+    let meta_bytes = with_outline
+        .set_metadata(
+            &Metadata {
+                title: Some("With Bookmarks".to_string()),
+                ..Default::default()
+            },
+            SaveOptions::default(),
+        )
+        .expect("set metadata");
+    let after_meta = Document::open(meta_bytes, None).expect("reopen meta");
+    assert_eq!(after_meta.outline(), outline);
+
+    // Inserting a blank page at index 1 must shift Chapter 2 from page 1 -> page 2
+    let inserted_bytes = after_meta
+        .insert_blank_page(1, 400.0, 300.0, SaveOptions::default())
+        .expect("insert blank");
+    let after_insert = Document::open(inserted_bytes, None).expect("reopen insert");
+    let shifted = after_insert.outline();
+    assert_eq!(shifted[0].page, Some(0));
+    assert_eq!(shifted[1].page, Some(2));
+
+    // Named destinations in /Catalog /Names /Dests must resolve in read_outline
+    let named_dest_pdf = build_pdf_from_objects(
+        &[
+            b"<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /Names << /Dests << /Names [(ch2) [4 0 R /Fit]] >> >> >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> >>".to_vec(),
+            b"<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 1 >>".to_vec(),
+            b"<< /Title (Named Target) /Parent 5 0 R /Dest (ch2) >>".to_vec(),
+        ],
+        1,
+    );
+    let named_doc = Document::open(named_dest_pdf, None).expect("open named dest");
+    let named_outline = named_doc.outline();
+    assert_eq!(named_outline.len(), 1);
+    assert_eq!(named_outline[0].title, "Named Target");
+    assert_eq!(named_outline[0].page, Some(1));
+}
+
+#[test]
+fn links_uri_and_dest_page() {
+    let link_pdf = build_pdf_from_objects(
+        &[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> /Annots [5 0 R 6 0 R] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> >>".to_vec(),
+            b"<< /Type /Annot /Subtype /Link /Rect [10 250 150 270] /A << /S /URI /URI (https://example.com) >> >>".to_vec(),
+            b"<< /Type /Annot /Subtype /Link /Rect [10 210 150 230] /A << /S /GoTo /D [4 0 R /Fit] >> >>".to_vec(),
+        ],
+        1,
+    );
+    let doc = Document::open(link_pdf, None).expect("open link pdf");
+    let annots = doc.annotations(0).expect("annots");
+    assert_eq!(annots.len(), 2);
+    assert_eq!(annots[0].kind, "Link");
+    assert_eq!(annots[0].uri.as_deref(), Some("https://example.com"));
+    assert_eq!(annots[0].dest_page, None);
+    assert_eq!(annots[1].kind, "Link");
+    assert_eq!(annots[1].uri, None);
+    assert_eq!(annots[1].dest_page, Some(1));
+}
+
+#[test]
+fn partial_line_redaction_and_annotation_stripping() {
+    // Single Tj line containing both public and secret text!
+    let stream = b"BT /F1 16 Tf 36 200 Td (Public SECRET Safe) Tj ET\n";
+    let obj5 = format!(
+        "<< /Length {} >>\nstream\n{}\nendstream",
+        stream.len(),
+        std::str::from_utf8(stream).expect("utf8")
+    );
+    let pdf = build_pdf_from_objects(
+        &[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            obj5.into_bytes(),
+        ],
+        1,
+    );
+    let doc = Document::open(pdf, None).expect("open");
+
+    // Tight search hit on "SECRET" inside the single line
+    let secret_hits = doc.search("SECRET", true).expect("search SECRET");
+    assert_eq!(secret_hits.len(), 1);
+    let sh = &secret_hits[0];
+    assert_eq!(sh.str, "SECRET");
+
+    // Add a sticky note right over SECRET
+    let with_note_bytes = doc
+        .add_annotations(
+            0,
+            &[NewAnnotation::Note {
+                x: sh.x,
+                y: sh.y,
+                contents: "SECRET-NOTE".to_string(),
+                color: [1.0, 1.0, 0.0],
+            }],
+            SaveOptions::default(),
+        )
+        .expect("add note");
+    let with_note = Document::open(with_note_bytes, None).expect("reopen note");
+    assert_eq!(with_note.annotations(0).expect("annots").len(), 1);
+
+    // Redact ONLY SECRET's tight box
+    let redacted_bytes = with_note
+        .redact(
+            &[(0, vec![[sh.x, sh.y, sh.w, sh.h]])],
+            [0.0, 0.0, 0.0],
+            SaveOptions { compress: false },
+        )
+        .expect("partial redact");
+    let redacted = Document::open(redacted_bytes.clone(), None).expect("reopen redacted");
+
+    // SECRET text AND overlapping note must be completely gone from text & raw bytes!
+    assert!(
+        redacted
+            .search("SECRET", false)
+            .expect("search secret")
+            .is_empty()
+    );
+    assert!(redacted.annotations(0).expect("annots").is_empty());
+    assert!(
+        !redacted_bytes.windows(6).any(|w| w == b"SECRET"),
+        "SECRET bytes leaked in redacted PDF"
+    );
+    // "Public" and "Safe" on the SAME Tj line must survive!
+    assert_eq!(
+        redacted
+            .search("Public", true)
+            .expect("search Public")
+            .len(),
+        1
+    );
+    assert_eq!(redacted.search("Safe", true).expect("search Safe").len(), 1);
+}
+
+#[test]
+fn rotated_page_stamps_watermarks_and_create_blank() {
+    let blank_bytes = Document::create_blank(400.0, 300.0).expect("create blank");
+    let blank = Document::open(blank_bytes, None).expect("open blank");
+    assert_eq!(blank.page_count(), 1);
+
+    // Rotate 90 degrees -> upright size is 300x400
+    let rot_bytes = blank
+        .rotate_pages(&[(0, 90)], SaveOptions::default())
+        .expect("rotate 90");
+    let rot = Document::open(rot_bytes, None).expect("open rotated");
+    let sz = rot.page_size(0).expect("size");
+    assert!((sz.width - 300.0).abs() < 0.1 && (sz.height - 400.0).abs() < 0.1);
+
+    // Stamp a red PNG at upright (20, 20, 40, 40) on the 90-degree rotated page
+    let img_bytes = rot
+        .stamp_image(
+            0,
+            &ImageStamp {
+                bytes: minimal_red_png(),
+                x: 20.0,
+                y: 20.0,
+                w: 40.0,
+                h: 40.0,
+            },
+            SaveOptions::default(),
+        )
+        .expect("stamp image on rotated page");
+    let with_img = Document::open(img_bytes, None).expect("open img");
+    let rendered = with_img.render(0, 72.0).expect("render rotated img");
+    let idx = (35 * rendered.width as usize + 35) * 4;
+    assert!(
+        rendered.rgba[idx] > 200 && rendered.rgba[idx + 1] < 30 && rendered.rgba[idx + 2] < 30,
+        "expected red pixel at upright (35, 35) on rotated page"
+    );
+
+    // Stamp a semi-transparent diagonal watermark on the rotated page
+    let wm_bytes = with_img
+        .stamp_text(
+            0,
+            &TextStamp {
+                text: "CONFIDENTIAL".to_string(),
+                x: 60.0,
+                y: 200.0,
+                size: 24.0,
+                color: [0.8, 0.0, 0.0],
+                opacity: 0.35,
+                rotation: 35.0,
+            },
+            SaveOptions::default(),
+        )
+        .expect("stamp watermark");
+    let with_wm = Document::open(wm_bytes, None).expect("open wm");
+    assert!(
+        !with_wm
+            .search("CONFIDENTIAL", true)
+            .expect("search wm")
+            .is_empty()
+    );
+}
+
+#[test]
+fn multi_hit_search_tight_boxes() {
+    let stream = b"BT /F1 14 Tf 20 200 Td (foo bar foo) Tj ET\n";
+    let obj5 = format!(
+        "<< /Length {} >>\nstream\n{}\nendstream",
+        stream.len(),
+        std::str::from_utf8(stream).expect("utf8")
+    );
+    let pdf = build_pdf_from_objects(
+        &[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            obj5.into_bytes(),
+        ],
+        1,
+    );
+    let doc = Document::open(pdf, None).expect("open");
+    let hits = doc.search("foo", false).expect("search foo");
+    assert_eq!(hits.len(), 2);
+    assert!(
+        hits[0].x + hits[0].w < hits[1].x,
+        "expected tight non-overlapping boxes: {:?} vs {:?}",
+        hits[0],
+        hits[1]
+    );
 }

@@ -50,6 +50,7 @@ export class EngineWorkerClient {
       insertBlankPage: (at, width, height, opts) =>
         this.#call("insertBlankPage", docId, { at, width, height, options: opts }),
       setMetadata: (meta, opts) => this.#call("setMetadata", docId, { meta, options: opts }),
+      setOutline: (items, opts) => this.#call("setOutline", docId, { items, options: opts }),
       fillForm: (values, opts) => this.#call("fillForm", docId, { values, options: opts }),
       addAnnotation: (page, annot, opts) =>
         this.#call("addAnnotation", docId, { page, annot, options: opts }),
@@ -67,6 +68,10 @@ export class EngineWorkerClient {
 
   merge(inputs, options) {
     return this.#call("merge", null, { inputs, options });
+  }
+
+  createBlank(width = 612, height = 792) {
+    return this.#call("createBlank", null, { width, height });
   }
 
   terminate() {

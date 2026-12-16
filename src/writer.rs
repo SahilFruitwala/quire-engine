@@ -5,9 +5,7 @@ use std::io::Write as IoWrite;
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use hayro::hayro_syntax::object::{
-    Array, Dict, MaybeRef, Object, ObjectIdentifier, Stream,
-};
+use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Object, ObjectIdentifier, Stream};
 use hayro::hayro_syntax::xref::XRef;
 
 use crate::EngineError;
@@ -227,8 +225,12 @@ impl PdfBuilder {
             Object::String(s) => PdfObj::Str(s.as_bytes().to_vec()),
             Object::Name(n) => PdfObj::Name(n.as_ref().to_vec()),
             Object::Array(arr) => self.import_array(xref, &arr, id_map, skip_parent, depth + 1),
-            Object::Dict(dict) => self.import_dict_inner(xref, &dict, id_map, skip_parent, depth + 1),
-            Object::Stream(stream) => self.import_stream(xref, &stream, id_map, skip_parent, depth + 1),
+            Object::Dict(dict) => {
+                self.import_dict_inner(xref, &dict, id_map, skip_parent, depth + 1)
+            }
+            Object::Stream(stream) => {
+                self.import_stream(xref, &stream, id_map, skip_parent, depth + 1)
+            }
         }
     }
 
@@ -298,10 +300,11 @@ impl PdfBuilder {
         skip_parent: bool,
         depth: usize,
     ) -> PdfObj {
-        let mut dict_pairs = match self.import_dict_inner(xref, stream.dict(), id_map, skip_parent, depth + 1) {
-            PdfObj::Dict(d) => d,
-            _ => Vec::new(),
-        };
+        let mut dict_pairs =
+            match self.import_dict_inner(xref, stream.dict(), id_map, skip_parent, depth + 1) {
+                PdfObj::Dict(d) => d,
+                _ => Vec::new(),
+            };
         // Drop stale /Length (writer recomputes exact length) and /Crypt filters (raw_data is decrypted).
         dict_pairs.retain(|(k, _)| k.as_slice() != b"Length");
         let data = stream.raw_data().into_owned();
@@ -481,7 +484,9 @@ fn write_obj(obj: &PdfObj, remap: &HashMap<u32, u32>, compress: bool, out: &mut 
         }
         PdfObj::Dict(pairs) => write_dict(pairs, remap, compress, None, out),
         PdfObj::Stream { dict, data } => {
-            let has_filter = dict.iter().any(|(k, _)| k.as_slice() == b"Filter" || k.as_slice() == b"F");
+            let has_filter = dict
+                .iter()
+                .any(|(k, _)| k.as_slice() == b"Filter" || k.as_slice() == b"F");
             let (final_data, added_flate) = if compress && !has_filter && data.len() > 64 {
                 let deflated = flate_compress(data);
                 if deflated.len() + 24 < data.len() {
@@ -539,7 +544,13 @@ fn write_dict(
 fn write_name(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(b'/');
     for &b in bytes {
-        if b <= 0x20 || b >= 0x7F || matches!(b, b'#' | b'/' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'%') {
+        if b <= 0x20
+            || b >= 0x7F
+            || matches!(
+                b,
+                b'#' | b'/' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'%'
+            )
+        {
             let _ = write!(out, "#{b:02X}");
         } else {
             out.push(b);

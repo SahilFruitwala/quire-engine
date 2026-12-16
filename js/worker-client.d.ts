@@ -34,6 +34,7 @@ export interface WorkerDocumentHandle {
   cropPage(page: number, rect: [number, number, number, number], options?: SaveOptions): Promise<Uint8Array>;
   insertBlankPage(at: number, width: number, height: number, options?: SaveOptions): Promise<Uint8Array>;
   setMetadata(meta: Partial<Metadata>, options?: SaveOptions): Promise<Uint8Array>;
+  setOutline(items: OutlineItem[], options?: SaveOptions): Promise<Uint8Array>;
   fillForm(values: Record<string, string>, options?: SaveOptions & { flatten?: boolean }): Promise<Uint8Array>;
   addAnnotation(page: number, annot: NewAnnotation, options?: SaveOptions): Promise<Uint8Array>;
   deleteAnnotation(page: number, annotIndex: number, options?: SaveOptions): Promise<Uint8Array>;
@@ -47,5 +48,6 @@ export declare class EngineWorkerClient {
   constructor(workerUrl?: string | URL);
   open(data: Uint8Array | ArrayBuffer, options?: OpenOptions): Promise<WorkerDocumentHandle>;
   merge(inputs: MergeInput[], options?: SaveOptions): Promise<Uint8Array>;
+  createBlank(width?: number, height?: number): Promise<Uint8Array>;
   terminate(): void;
 }

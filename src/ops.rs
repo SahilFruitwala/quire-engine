@@ -4,10 +4,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::object::dict::keys::{A, D, DEST, FIRST, NEXT, OUTLINES, S, TITLE};
 use hayro::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier};
 use hayro::hayro_syntax::page::Rotation;
-use hayro::hayro_syntax::Pdf;
 
 use crate::writer::{PdfBuilder, PdfObj};
 use crate::{Document, EngineError};
@@ -74,22 +74,128 @@ pub fn read_outline(pdf: &Pdf) -> Vec<OutlineItem> {
         return Vec::new();
     };
 
-    // Map each page's indirect object ID -> 0-based page index.
+    let page_id_map = build_page_id_map(pdf);
+    let named_dests = collect_named_dests(pdf, &root, &page_id_map);
+
+    let mut visited = HashSet::new();
+    walk_outline_siblings(xref, &outlines, &page_id_map, &named_dests, &mut visited, 0)
+}
+
+pub(crate) fn build_page_id_map(pdf: &Pdf) -> HashMap<ObjectIdentifier, usize> {
     let mut page_id_map = HashMap::new();
     for (idx, page) in pdf.pages().iter().enumerate() {
         if let Some(id) = page.raw().obj_id() {
             page_id_map.insert(id, idx);
         }
     }
+    page_id_map
+}
 
-    let mut visited = HashSet::new();
-    walk_outline_siblings(xref, &outlines, &page_id_map, &mut visited, 0)
+pub(crate) fn collect_named_dests(
+    pdf: &Pdf,
+    root: &Dict<'_>,
+    page_id_map: &HashMap<ObjectIdentifier, usize>,
+) -> HashMap<Vec<u8>, usize> {
+    let mut map = HashMap::new();
+    let xref = pdf.xref();
+
+    // PDF 1.1: /Catalog /Dests dictionary
+    if let Some(dests_dict) = root.get::<Dict<'_>>(b"Dests") {
+        for key in dests_dict.keys() {
+            let kb: &[u8] = key.as_ref();
+            if let Some(page) = resolve_dest_entry_from_dict(&dests_dict, kb, page_id_map) {
+                map.insert(kb.to_vec(), page);
+            }
+        }
+    }
+
+    // PDF 1.2+: /Catalog /Names /Dests name tree
+    if let Some(names_dict) = root.get::<Dict<'_>>(b"Names")
+        && let Some(dests_tree) = names_dict.get::<Dict<'_>>(b"Dests")
+    {
+        walk_dest_name_tree(xref, &dests_tree, page_id_map, &mut map, 0);
+    }
+
+    map
+}
+
+fn walk_dest_name_tree(
+    xref: &hayro::hayro_syntax::xref::XRef,
+    node: &Dict<'_>,
+    page_id_map: &HashMap<ObjectIdentifier, usize>,
+    out: &mut HashMap<Vec<u8>, usize>,
+    depth: usize,
+) {
+    if depth > 32 {
+        return;
+    }
+    if let Some(names_arr) = node.get::<Array<'_>>(b"Names") {
+        let mut iter = names_arr.raw_iter();
+        while let (Some(k_item), Some(v_item)) = (iter.next(), iter.next()) {
+            let key_bytes = match k_item {
+                hayro::hayro_syntax::object::MaybeRef::NotRef(Object::String(s)) => {
+                    Some(s.as_bytes().to_vec())
+                }
+                hayro::hayro_syntax::object::MaybeRef::Ref(r) => xref
+                    .get::<hayro::hayro_syntax::object::String<'_>>(r.into())
+                    .map(|s| s.as_bytes().to_vec()),
+                _ => None,
+            };
+            let Some(kb) = key_bytes else {
+                continue;
+            };
+            let val_obj = match v_item {
+                hayro::hayro_syntax::object::MaybeRef::Ref(r) => xref.get::<Object<'_>>(r.into()),
+                hayro::hayro_syntax::object::MaybeRef::NotRef(o) => Some(o),
+            };
+            if let Some(obj) = val_obj
+                && let Some(page) = page_from_dest_object(&obj, page_id_map)
+            {
+                out.insert(kb, page);
+            }
+        }
+    }
+    if let Some(kids_arr) = node.get::<Array<'_>>(b"Kids") {
+        for item in kids_arr.raw_iter() {
+            let child = match item {
+                hayro::hayro_syntax::object::MaybeRef::Ref(r) => xref.get::<Dict<'_>>(r.into()),
+                hayro::hayro_syntax::object::MaybeRef::NotRef(Object::Dict(d)) => Some(d),
+                _ => None,
+            };
+            if let Some(cd) = child {
+                walk_dest_name_tree(xref, &cd, page_id_map, out, depth + 1);
+            }
+        }
+    }
+}
+
+fn resolve_dest_entry_from_dict(
+    dict: &Dict<'_>,
+    key: &[u8],
+    page_id_map: &HashMap<ObjectIdentifier, usize>,
+) -> Option<usize> {
+    let obj = dict.get::<Object<'_>>(key)?;
+    page_from_dest_object(&obj, page_id_map)
+}
+
+fn page_from_dest_object(
+    obj: &Object<'_>,
+    page_id_map: &HashMap<ObjectIdentifier, usize>,
+) -> Option<usize> {
+    match obj {
+        Object::Array(arr) => page_from_dest_array(arr, page_id_map),
+        Object::Dict(d) => d
+            .get::<Array<'_>>(D)
+            .and_then(|arr| page_from_dest_array(&arr, page_id_map)),
+        _ => None,
+    }
 }
 
 fn walk_outline_siblings(
     xref: &hayro::hayro_syntax::xref::XRef,
     parent: &Dict<'_>,
     page_id_map: &HashMap<ObjectIdentifier, usize>,
+    named_dests: &HashMap<Vec<u8>, usize>,
     visited: &mut HashSet<ObjectIdentifier>,
     depth: usize,
 ) -> Vec<OutlineItem> {
@@ -110,8 +216,9 @@ fn walk_outline_siblings(
             .get::<hayro::hayro_syntax::object::String<'_>>(TITLE)
             .map(|s| decode_pdf_text(s.as_bytes()))
             .unwrap_or_default();
-        let page = resolve_outline_page(&dict, page_id_map);
-        let children = walk_outline_siblings(xref, &dict, page_id_map, visited, depth + 1);
+        let page = resolve_dest_page(&dict, page_id_map, named_dests);
+        let children =
+            walk_outline_siblings(xref, &dict, page_id_map, named_dests, visited, depth + 1);
         items.push(OutlineItem {
             title,
             page,
@@ -122,20 +229,36 @@ fn walk_outline_siblings(
     items
 }
 
-fn resolve_outline_page(
+pub(crate) fn resolve_dest_page(
     dict: &Dict<'_>,
     page_id_map: &HashMap<ObjectIdentifier, usize>,
+    named_dests: &HashMap<Vec<u8>, usize>,
 ) -> Option<usize> {
-    if let Some(dest) = dict.get::<Array<'_>>(DEST) {
-        return page_from_dest_array(&dest, page_id_map);
+    if let Some(dest) = dict.get::<Object<'_>>(DEST)
+        && let Some(p) = resolve_dest_value(&dest, page_id_map, named_dests)
+    {
+        return Some(p);
     }
     if let Some(action) = dict.get::<Dict<'_>>(A)
         && action.get::<Name<'_>>(S).as_deref() == Some(b"GoTo")
-        && let Some(dest) = action.get::<Array<'_>>(D)
+        && let Some(dest) = action.get::<Object<'_>>(D)
     {
-        return page_from_dest_array(&dest, page_id_map);
+        return resolve_dest_value(&dest, page_id_map, named_dests);
     }
     None
+}
+
+fn resolve_dest_value(
+    dest: &Object<'_>,
+    page_id_map: &HashMap<ObjectIdentifier, usize>,
+    named_dests: &HashMap<Vec<u8>, usize>,
+) -> Option<usize> {
+    match dest {
+        Object::Array(arr) => page_from_dest_array(arr, page_id_map),
+        Object::Name(n) => named_dests.get(n.as_ref()).copied(),
+        Object::String(s) => named_dests.get(s.as_bytes()).copied(),
+        _ => None,
+    }
 }
 
 fn page_from_dest_array(
@@ -157,6 +280,9 @@ fn page_from_dest_array(
 }
 
 /// Search across all pages of `doc` for `query` and return matching positioned spans.
+///
+/// Finds all non-overlapping occurrences within each text item and computes a proportional
+/// horizontal bounding box for each match.
 pub fn search_document(
     doc: &Document,
     query: &str,
@@ -165,34 +291,86 @@ pub fn search_document(
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    let needle = if case_sensitive {
-        query.to_string()
+    let needle_chars: Vec<char> = if case_sensitive {
+        query.chars().collect()
     } else {
-        query.to_lowercase()
+        query.to_lowercase().chars().collect()
     };
+    let needle_len = needle_chars.len();
+    if needle_len == 0 {
+        return Ok(Vec::new());
+    }
 
     let mut matches = Vec::new();
     for page in 0..doc.page_count() {
         let items = doc.text(page)?;
         for item in items {
-            let matched = if case_sensitive {
-                item.str.contains(&needle)
+            let orig_chars: Vec<char> = item.str.chars().collect();
+            let total_chars = orig_chars.len();
+            if total_chars < needle_len {
+                continue;
+            }
+            let hay_chars: Vec<char> = if case_sensitive {
+                orig_chars.clone()
             } else {
-                item.str.to_lowercase().contains(&needle)
+                orig_chars.iter().flat_map(|c| c.to_lowercase()).collect()
             };
-            if matched {
-                matches.push(SearchMatch {
-                    page,
-                    str: item.str,
-                    x: item.x,
-                    y: item.y,
-                    w: item.w,
-                    h: item.h,
-                });
+            // Only use proportional char indexing when lowercasing preserves char count.
+            if hay_chars.len() == total_chars {
+                let mut pos = 0usize;
+                while pos + needle_len <= total_chars {
+                    if hay_chars[pos..pos + needle_len] == needle_chars[..] {
+                        let frac_start = pos as f32 / total_chars as f32;
+                        let frac_len = needle_len as f32 / total_chars as f32;
+                        let matched_str: String =
+                            orig_chars[pos..pos + needle_len].iter().collect();
+                        matches.push(SearchMatch {
+                            page,
+                            str: matched_str,
+                            x: item.x + item.w * frac_start,
+                            y: item.y,
+                            w: item.w * frac_len,
+                            h: item.h,
+                        });
+                        pos += needle_len;
+                    } else {
+                        pos += 1;
+                    }
+                }
+            } else {
+                let hay_lower = item.str.to_lowercase();
+                let needle_lower = query.to_lowercase();
+                if hay_lower.contains(&needle_lower) {
+                    matches.push(SearchMatch {
+                        page,
+                        str: item.str,
+                        x: item.x,
+                        y: item.y,
+                        w: item.w,
+                        h: item.h,
+                    });
+                }
             }
         }
     }
     Ok(matches)
+}
+
+/// Create a brand-new single-page blank PDF of `width x height` points.
+pub fn create_blank_pdf(width: f32, height: f32) -> Result<Vec<u8>, EngineError> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Err(EngineError::InvalidArgument(
+            "blank page width and height must be finite and > 0".to_string(),
+        ));
+    }
+    let mut builder = PdfBuilder::new();
+    let pid = make_blank_page(&mut builder, width, height);
+    let pages_root = builder.build_page_tree(&[pid]);
+    let catalog_id = builder.add(PdfObj::Dict(vec![
+        (b"Type".to_vec(), PdfObj::name(b"Catalog")),
+        (b"Pages".to_vec(), PdfObj::Ref(pages_root)),
+    ]));
+    builder.write_pdf(catalog_id, None, false)
 }
 
 /// Graft selected pages from one or more documents into a brand-new clean PDF.
@@ -258,6 +436,11 @@ pub(crate) fn graft_page(
     page: &hayro::hayro_syntax::page::Page<'_>,
     id_map: &mut HashMap<ObjectIdentifier, u32>,
 ) -> u32 {
+    let pid = builder.alloc();
+    if let Some(oid) = page.raw().obj_id() {
+        id_map.insert(oid, pid);
+    }
+
     let mut page_obj = builder.import_dict(xref, page.raw(), id_map, true);
     page_obj.dict_set(b"Type", PdfObj::name(b"Page"));
 
@@ -303,7 +486,8 @@ pub(crate) fn graft_page(
     // Drop /StructParents since structure trees are not carried across graft.
     page_obj.dict_remove(b"StructParents");
 
-    builder.add(page_obj)
+    builder.set(pid, page_obj);
+    pid
 }
 
 fn build_resources_dict(
@@ -331,9 +515,212 @@ fn build_resources_dict(
     PdfObj::Dict(pairs)
 }
 
+/// Finalize a modified single-document PDF while preserving `/Outlines` and `/AcroForm`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_single_doc(
+    builder: &mut PdfBuilder,
+    pdf: &Pdf,
+    page_ids: &[u32],
+    id_map: &mut HashMap<ObjectIdentifier, u32>,
+    metadata: &Metadata,
+    outline_override: Option<&[OutlineItem]>,
+    outline_shift: Option<usize>,
+    opts: SaveOptions,
+) -> Result<Vec<u8>, EngineError> {
+    let pages_root = builder.build_page_tree(page_ids);
+    let mut catalog = vec![
+        (b"Type".to_vec(), PdfObj::name(b"Catalog")),
+        (b"Pages".to_vec(), PdfObj::Ref(pages_root)),
+    ];
+
+    // Preserve or replace /Outlines.
+    let outline_id = match outline_override {
+        Some(items) => build_outline_tree(builder, items, page_ids),
+        None => {
+            let mut existing = read_outline(pdf);
+            if let Some(at) = outline_shift {
+                shift_outline_pages(&mut existing, at);
+            }
+            build_outline_tree(builder, &existing, page_ids)
+        }
+    };
+    if let Some(oid) = outline_id {
+        catalog.push((b"Outlines".to_vec(), PdfObj::Ref(oid)));
+    }
+
+    // Preserve /AcroForm if present on the source catalog.
+    let xref = pdf.xref();
+    if let Some(root) = xref.get::<Dict<'_>>(xref.root_id())
+        && let Some(raw_af) = root.get_raw::<Object<'_>>(b"AcroForm")
+    {
+        let af_obj = match raw_af {
+            hayro::hayro_syntax::object::MaybeRef::Ref(r) => {
+                PdfObj::Ref(builder.import_ref(xref, r.into(), id_map, false))
+            }
+            hayro::hayro_syntax::object::MaybeRef::NotRef(Object::Dict(d)) => {
+                builder.import_dict(xref, &d, id_map, false)
+            }
+            _ => PdfObj::Null,
+        };
+        if !matches!(af_obj, PdfObj::Null) {
+            catalog.push((b"AcroForm".to_vec(), af_obj));
+        }
+    }
+
+    let catalog_id = builder.add(PdfObj::Dict(catalog));
+    let info_id = build_info_dict(builder, metadata);
+    builder.write_pdf(catalog_id, info_id, opts.compress)
+}
+
+fn shift_outline_pages(items: &mut [OutlineItem], at: usize) {
+    for item in items {
+        if let Some(p) = item.page.as_mut()
+            && *p >= at
+        {
+            *p += 1;
+        }
+        shift_outline_pages(&mut item.children, at);
+    }
+}
+
+fn build_outline_tree(
+    builder: &mut PdfBuilder,
+    items: &[OutlineItem],
+    page_ids: &[u32],
+) -> Option<u32> {
+    if items.is_empty() {
+        return None;
+    }
+    let root_id = builder.alloc();
+    let (first, last, total) = build_outline_level(builder, root_id, items, page_ids);
+    let mut dict = vec![
+        (b"Type".to_vec(), PdfObj::name(b"Outlines")),
+        (b"Count".to_vec(), PdfObj::Int(total as i64)),
+    ];
+    if let Some(f) = first {
+        dict.push((b"First".to_vec(), PdfObj::Ref(f)));
+    }
+    if let Some(l) = last {
+        dict.push((b"Last".to_vec(), PdfObj::Ref(l)));
+    }
+    builder.set(root_id, PdfObj::Dict(dict));
+    Some(root_id)
+}
+
+fn build_outline_level(
+    builder: &mut PdfBuilder,
+    parent_id: u32,
+    items: &[OutlineItem],
+    page_ids: &[u32],
+) -> (Option<u32>, Option<u32>, usize) {
+    if items.is_empty() {
+        return (None, None, 0);
+    }
+    let ids: Vec<u32> = (0..items.len()).map(|_| builder.alloc()).collect();
+    let mut total_count = items.len();
+
+    for (idx, (item, &id)) in items.iter().zip(ids.iter()).enumerate() {
+        let mut dict = vec![
+            (b"Title".to_vec(), PdfObj::Str(encode_pdf_text(&item.title))),
+            (b"Parent".to_vec(), PdfObj::Ref(parent_id)),
+        ];
+        if idx > 0 {
+            dict.push((b"Prev".to_vec(), PdfObj::Ref(ids[idx - 1])));
+        }
+        if idx + 1 < ids.len() {
+            dict.push((b"Next".to_vec(), PdfObj::Ref(ids[idx + 1])));
+        }
+        if let Some(page_idx) = item.page
+            && let Some(&pid) = page_ids.get(page_idx)
+        {
+            dict.push((
+                b"Dest".to_vec(),
+                PdfObj::Array(vec![PdfObj::Ref(pid), PdfObj::name(b"Fit")]),
+            ));
+        }
+        if !item.children.is_empty() {
+            let (c_first, c_last, c_count) =
+                build_outline_level(builder, id, &item.children, page_ids);
+            if let Some(f) = c_first {
+                dict.push((b"First".to_vec(), PdfObj::Ref(f)));
+            }
+            if let Some(l) = c_last {
+                dict.push((b"Last".to_vec(), PdfObj::Ref(l)));
+            }
+            dict.push((b"Count".to_vec(), PdfObj::Int(c_count as i64)));
+            total_count += c_count;
+        }
+        builder.set(id, PdfObj::Dict(dict));
+    }
+
+    (ids.first().copied(), ids.last().copied(), total_count)
+}
+
 /// Rewrite/save a single document cleanly (supports lossless compression & decryption drop).
 pub fn save_document(doc: &Document, opts: SaveOptions) -> Result<Vec<u8>, EngineError> {
-    merge_documents(&[(doc, None)], opts)
+    let pdf = doc.pdf();
+    let pages = pdf.pages();
+    let mut builder = PdfBuilder::new();
+    let mut id_map = HashMap::new();
+    let mut page_ids = Vec::with_capacity(pages.len());
+    for page in pages.iter() {
+        page_ids.push(graft_page(&mut builder, pdf.xref(), page, &mut id_map));
+    }
+    let meta = read_metadata(pdf);
+    finalize_single_doc(
+        &mut builder,
+        pdf,
+        &page_ids,
+        &mut id_map,
+        &meta,
+        None,
+        None,
+        opts,
+    )
+}
+
+/// Replace the `/Outlines` bookmark tree and return new PDF bytes.
+pub fn set_outline(
+    doc: &Document,
+    items: &[OutlineItem],
+    opts: SaveOptions,
+) -> Result<Vec<u8>, EngineError> {
+    let pdf = doc.pdf();
+    let pages = pdf.pages();
+    validate_outline_pages(items, pages.len())?;
+
+    let mut builder = PdfBuilder::new();
+    let mut id_map = HashMap::new();
+    let mut page_ids = Vec::with_capacity(pages.len());
+    for page in pages.iter() {
+        page_ids.push(graft_page(&mut builder, pdf.xref(), page, &mut id_map));
+    }
+    let meta = read_metadata(pdf);
+    finalize_single_doc(
+        &mut builder,
+        pdf,
+        &page_ids,
+        &mut id_map,
+        &meta,
+        Some(items),
+        None,
+        opts,
+    )
+}
+
+fn validate_outline_pages(items: &[OutlineItem], page_count: usize) -> Result<(), EngineError> {
+    for item in items {
+        if let Some(p) = item.page
+            && p >= page_count
+        {
+            return Err(EngineError::PageOutOfRange {
+                page: p,
+                count: page_count,
+            });
+        }
+        validate_outline_pages(&item.children, page_count)?;
+    }
+    Ok(())
 }
 
 /// Rotate selected pages by `delta_degrees` (must be a multiple of 90) and return new PDF bytes.
@@ -383,13 +770,17 @@ pub fn rotate_pages(
         page_ids.push(pid);
     }
 
-    let pages_root = builder.build_page_tree(&page_ids);
-    let catalog_id = builder.add(PdfObj::Dict(vec![
-        (b"Type".to_vec(), PdfObj::name(b"Catalog")),
-        (b"Pages".to_vec(), PdfObj::Ref(pages_root)),
-    ]));
-    let info_id = build_info_dict(&mut builder, &read_metadata(pdf));
-    builder.write_pdf(catalog_id, info_id, opts.compress)
+    let meta = read_metadata(pdf);
+    finalize_single_doc(
+        &mut builder,
+        pdf,
+        &page_ids,
+        &mut id_map,
+        &meta,
+        None,
+        None,
+        opts,
+    )
 }
 
 /// Crop a single page using upright top-left coordinates `[x, y, w, h]` in PDF points.
@@ -400,7 +791,8 @@ pub fn crop_page(
     opts: SaveOptions,
 ) -> Result<Vec<u8>, EngineError> {
     let [x, y, w, h] = rect;
-    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
         return Err(EngineError::InvalidArgument(
             "crop rect [x, y, w, h] must be finite with w > 0 and h > 0".to_string(),
         ));
@@ -447,13 +839,17 @@ pub fn crop_page(
         page_ids.push(pid);
     }
 
-    let pages_root = builder.build_page_tree(&page_ids);
-    let catalog_id = builder.add(PdfObj::Dict(vec![
-        (b"Type".to_vec(), PdfObj::name(b"Catalog")),
-        (b"Pages".to_vec(), PdfObj::Ref(pages_root)),
-    ]));
-    let info_id = build_info_dict(&mut builder, &read_metadata(pdf));
-    builder.write_pdf(catalog_id, info_id, opts.compress)
+    let meta = read_metadata(pdf);
+    finalize_single_doc(
+        &mut builder,
+        pdf,
+        &page_ids,
+        &mut id_map,
+        &meta,
+        None,
+        None,
+        opts,
+    )
 }
 
 /// Insert a blank page of `width x height` points at 0-based index `at` (`0..=page_count`).
@@ -492,13 +888,17 @@ pub fn insert_blank_page(
         page_ids.push(make_blank_page(&mut builder, width, height));
     }
 
-    let pages_root = builder.build_page_tree(&page_ids);
-    let catalog_id = builder.add(PdfObj::Dict(vec![
-        (b"Type".to_vec(), PdfObj::name(b"Catalog")),
-        (b"Pages".to_vec(), PdfObj::Ref(pages_root)),
-    ]));
-    let info_id = build_info_dict(&mut builder, &read_metadata(pdf));
-    builder.write_pdf(catalog_id, info_id, opts.compress)
+    let meta = read_metadata(pdf);
+    finalize_single_doc(
+        &mut builder,
+        pdf,
+        &page_ids,
+        &mut id_map,
+        &meta,
+        None,
+        Some(at),
+        opts,
+    )
 }
 
 /// Update `/Info` metadata and return new PDF bytes.
@@ -517,13 +917,16 @@ pub fn set_metadata(
         page_ids.push(graft_page(&mut builder, pdf.xref(), page, &mut id_map));
     }
 
-    let pages_root = builder.build_page_tree(&page_ids);
-    let catalog_id = builder.add(PdfObj::Dict(vec![
-        (b"Type".to_vec(), PdfObj::name(b"Catalog")),
-        (b"Pages".to_vec(), PdfObj::Ref(pages_root)),
-    ]));
-    let info_id = build_info_dict(&mut builder, metadata);
-    builder.write_pdf(catalog_id, info_id, opts.compress)
+    finalize_single_doc(
+        &mut builder,
+        pdf,
+        &page_ids,
+        &mut id_map,
+        metadata,
+        None,
+        None,
+        opts,
+    )
 }
 
 fn make_blank_page(builder: &mut PdfBuilder, width: f32, height: f32) -> u32 {

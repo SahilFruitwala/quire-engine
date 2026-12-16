@@ -114,7 +114,8 @@ impl TextDevice {
             let along = dx * span.dir_x + dy * span.dir_y;
             let perp = (-dx * span.dir_y + dy * span.dir_x).abs();
 
-            if same_dir && perp <= ref_em * 0.45 && along >= -ref_em * 0.4 && along <= ref_em * 0.85 {
+            if same_dir && perp <= ref_em * 0.45 && along >= -ref_em * 0.4 && along <= ref_em * 0.85
+            {
                 if !is_whitespace
                     && along > ref_em * 0.2
                     && !span.text.ends_with(char::is_whitespace)

@@ -20,7 +20,9 @@ fn minimal_pdf() -> Vec<u8> {
     }
 
     let xref_offset = pdf.len();
-    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
     for off in offsets {
         pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
@@ -55,17 +57,30 @@ fn open_size_render_text_smoke() {
         .iter()
         .filter(|px| px[0] < 250 || px[1] < 250 || px[2] < 250)
         .count();
-    assert!(non_white > 50, "expected rendered text pixels, got {non_white}");
+    assert!(
+        non_white > 50,
+        "expected rendered text pixels, got {non_white}"
+    );
 
     let items = doc.text(0).expect("extract text");
-    let joined: String = items.iter().map(|i| i.str.as_str()).collect::<Vec<_>>().join(" ");
+    let joined: String = items
+        .iter()
+        .map(|i| i.str.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
         joined.contains("Hello") && joined.contains("Quire"),
         "expected 'Hello Quire', got {joined:?} ({items:?})"
     );
     for item in &items {
-        assert!(item.w > 0.0 && item.h > 0.0, "expected positive bbox: {item:?}");
-        assert!(item.x >= 0.0 && item.y >= 0.0, "expected in-page coords: {item:?}");
+        assert!(
+            item.w > 0.0 && item.h > 0.0,
+            "expected positive bbox: {item:?}"
+        );
+        assert!(
+            item.x >= 0.0 && item.y >= 0.0,
+            "expected in-page coords: {item:?}"
+        );
     }
 }
 
@@ -115,7 +130,9 @@ fn cropped_out_text_is_excluded() {
         pdf.extend_from_slice(obj);
     }
     let xref_offset = pdf.len();
-    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
     for off in offsets {
         pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
@@ -133,7 +150,14 @@ fn cropped_out_text_is_excluded() {
     assert!((size.height - 150.0).abs() < 0.01);
 
     let items = doc.text(0).expect("extract text");
-    let joined: String = items.iter().map(|i| i.str.as_str()).collect::<Vec<_>>().join(" ");
+    let joined: String = items
+        .iter()
+        .map(|i| i.str.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(joined.contains("Inside"), "expected Inside, got {joined:?}");
-    assert!(!joined.contains("Outside"), "cropped-out text leaked: {joined:?}");
+    assert!(
+        !joined.contains("Outside"),
+        "cropped-out text leaked: {joined:?}"
+    );
 }

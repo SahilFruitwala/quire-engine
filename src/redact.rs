@@ -2,12 +2,13 @@
 //! redaction rectangles from page content streams and paints opaque redaction boxes.
 
 use std::collections::HashMap;
-use std::fmt::Write;
+use std::fmt::Write as FmtWrite;
+use std::io::Write as IoWrite;
 
 use hayro::hayro_interpret::font::{Glyph, GlyphRun};
-use hayro::hayro_interpret::hayro_syntax::content::Instruction;
-use hayro::hayro_interpret::hayro_syntax::object::Object;
-use hayro::hayro_interpret::hayro_syntax::page::Page;
+use hayro::hayro_interpret::hayro_syntax::content::{Instruction, UntypedIter};
+use hayro::hayro_interpret::hayro_syntax::object::{Dict, Name, Object, Stream};
+use hayro::hayro_interpret::hayro_syntax::page::{Page, Resources};
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{
     BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
@@ -15,8 +16,9 @@ use hayro::hayro_interpret::{
 };
 use hayro::kurbo::{Affine, BezPath, Point, Rect, Shape};
 
+use crate::forms::pdf_rect_to_upright;
 use crate::ops::{
-    SaveOptions, build_info_dict, graft_page, read_metadata, upright_rect_to_pdf_box,
+    SaveOptions, finalize_single_doc, graft_page, read_metadata, upright_rect_to_pdf_box,
 };
 use crate::writer::{PdfBuilder, PdfObj};
 use crate::{Document, EngineError};
@@ -45,7 +47,13 @@ pub fn redact_pages(
         }
         let entry = page_rects.entry(*page_idx).or_default();
         for &[x, y, w, h] in rects {
-            if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            if !x.is_finite()
+                || !y.is_finite()
+                || !w.is_finite()
+                || !h.is_finite()
+                || w <= 0.0
+                || h <= 0.0
+            {
                 return Err(EngineError::InvalidArgument(
                     "redaction rect [x, y, w, h] must be finite with w > 0 and h > 0".to_string(),
                 ));
@@ -68,29 +76,98 @@ pub fn redact_pages(
         if let Some(rects) = page_rects.get(&idx)
             && !rects.is_empty()
         {
-            let cleaned_stream = rewrite_redacted_content(page, rects, color);
+            let cleaned_stream =
+                rewrite_redacted_content(&mut builder, pid, page, rects, color, &mut id_map);
             let stream_id = builder.add_flate_stream(Vec::new(), &cleaned_stream);
             if let Some(pobj) = builder.get_mut(pid) {
                 pobj.dict_set(b"Contents", PdfObj::Ref(stream_id));
             }
+            strip_redacted_annotations(&mut builder, pid, page, rects);
         }
         page_ids.push(pid);
     }
 
-    let pages_root = builder.build_page_tree(&page_ids);
-    let catalog_id = builder.add(PdfObj::Dict(vec![
-        (b"Type".to_vec(), PdfObj::name(b"Catalog")),
-        (b"Pages".to_vec(), PdfObj::Ref(pages_root)),
-    ]));
-    let info_id = build_info_dict(&mut builder, &read_metadata(pdf));
-    builder.write_pdf(catalog_id, info_id, opts.compress)
+    let meta = read_metadata(pdf);
+    finalize_single_doc(
+        &mut builder,
+        pdf,
+        &page_ids,
+        &mut id_map,
+        &meta,
+        None,
+        None,
+        opts,
+    )
 }
 
-/// Probe which glyph runs on `page` intersect any redaction rect.
+fn strip_redacted_annotations(
+    builder: &mut PdfBuilder,
+    page_id: u32,
+    page: &Page<'_>,
+    rects: &[Rect],
+) {
+    let Some(annots_arr) = builder
+        .get(page_id)
+        .and_then(|p| p.dict_get(b"Annots"))
+        .and_then(|a| builder.resolve(a))
+        .and_then(|a| a.as_array())
+        .map(|a| a.to_vec())
+    else {
+        return;
+    };
+
+    let mut kept = Vec::with_capacity(annots_arr.len());
+    for annot_ref in annots_arr {
+        let overlaps = builder
+            .resolve(&annot_ref)
+            .and_then(|a| a.dict_get(b"Rect"))
+            .and_then(|r| r.as_array())
+            .and_then(|arr| {
+                if arr.len() < 4 {
+                    return None;
+                }
+                let pdf_r = hayro::hayro_syntax::object::Rect::new(
+                    arr[0].as_f64()?,
+                    arr[1].as_f64()?,
+                    arr[2].as_f64()?,
+                    arr[3].as_f64()?,
+                );
+                let [ux, uy, uw, uh] = pdf_rect_to_upright(pdf_r, page);
+                let ur = Rect::new(
+                    f64::from(ux),
+                    f64::from(uy),
+                    f64::from(ux + uw),
+                    f64::from(uy + uh),
+                );
+                Some(rects.iter().any(|rr| rects_overlap(ur, *rr)))
+            })
+            .unwrap_or(false);
+        if !overlaps {
+            kept.push(annot_ref);
+        }
+    }
+
+    if let Some(pobj) = builder.get_mut(page_id) {
+        if kept.is_empty() {
+            pobj.dict_remove(b"Annots");
+        } else {
+            pobj.dict_set(b"Annots", PdfObj::Array(kept));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GlyphHit {
+    hit: bool,
+    /// Estimated advance width in thousandths of text-space units (for `TJ` offset preservation).
+    advance_1000: f64,
+}
+
+/// Probe which glyphs in each text-showing run on `page` intersect any redaction rect.
 struct RedactProbe<'r> {
     rects: &'r [Rect],
-    /// For each text-showing run in execution order: `true` if any glyph intersects a redaction rect.
-    run_hits: Vec<bool>,
+    /// For each text-showing run in execution order: per-glyph hit & advance info.
+    runs: Vec<Vec<GlyphHit>>,
     last_fill_sig: Option<(usize, i64, i64)>,
 }
 
@@ -138,14 +215,19 @@ impl<'a> Device<'a> for RedactProbe<'_> {
             _ => self.last_fill_sig = None,
         }
 
-        let mut hit = false;
-        for glyph in glyphs {
+        let mut glyph_hits = Vec::with_capacity(glyphs.len());
+        for (idx, glyph) in glyphs.iter().enumerate() {
             let full = props.transform * glyph.transform();
             let local = match &**glyph {
                 Glyph::Outline(g) => {
                     let b = g.outline().bounding_box();
                     if b.width() > 0.0 || b.height() > 0.0 {
-                        Rect::new(b.x0.min(0.0), b.y0.min(-200.0), b.x1.max(250.0), b.y1.max(850.0))
+                        Rect::new(
+                            b.x0.min(0.0),
+                            b.y0.min(-200.0),
+                            b.x1.max(250.0),
+                            b.y1.max(850.0),
+                        )
                     } else {
                         Rect::new(0.0, -200.0, 280.0, 750.0)
                     }
@@ -156,16 +238,37 @@ impl<'a> Device<'a> for RedactProbe<'_> {
                 }
             };
             let bbox = transform_bbox(full, local);
-            if self.rects.iter().any(|r| rects_overlap(bbox, *r)) {
-                hit = true;
-                break;
-            }
+            let hit = self.rects.iter().any(|r| rects_overlap(bbox, *r));
+
+            // Estimate glyph advance in thousandths of text space from the next glyph's origin.
+            let advance_1000 = glyphs
+                .get(idx + 1)
+                .and_then(|next| {
+                    let inv = full.inverse();
+                    let next_origin = (props.transform * next.transform()) * Point::ORIGIN;
+                    let local_next = inv * next_origin;
+                    if local_next.x > 0.0 && local_next.x < 3000.0 {
+                        Some(local_next.x)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(local.x1.clamp(200.0, 1200.0));
+
+            glyph_hits.push(GlyphHit { hit, advance_1000 });
         }
-        self.run_hits.push(hit);
+        self.runs.push(glyph_hits);
     }
 }
 
-fn rewrite_redacted_content<'a>(page: &'a Page<'a>, rects: &[Rect], color: [f32; 3]) -> Vec<u8> {
+fn rewrite_redacted_content<'a>(
+    builder: &mut PdfBuilder,
+    page_id: u32,
+    page: &'a Page<'a>,
+    rects: &[Rect],
+    color: [f32; 3],
+    id_map: &mut HashMap<hayro::hayro_syntax::object::ObjectIdentifier, u32>,
+) -> Vec<u8> {
     let (width, height) = page.render_dimensions();
     let target = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
     let transform = page.initial_transform(true).to_kurbo();
@@ -174,30 +277,33 @@ fn rewrite_redacted_content<'a>(page: &'a Page<'a>, rects: &[Rect], color: [f32;
     let mut state = Context::new(transform, target, &cache, page.xref(), settings);
     let mut probe = RedactProbe {
         rects,
-        run_hits: Vec::new(),
+        runs: Vec::new(),
         last_fill_sig: None,
     };
     interpret_page(page, &mut state, &mut probe);
 
-    let mut out = Vec::new();
+    // Isolate original content in q ... Q so any leftover CTM/clip does not affect the overlay.
+    let mut out = Vec::with_capacity(4096);
+    out.extend_from_slice(b"q\n");
     let mut run_idx = 0usize;
+    let mut updated_xobjs: Vec<(Vec<u8>, PdfObj)> = Vec::new();
 
-    let mut ops = page.operations();
-    while let Some(instr) = ops.next() {
-        let op = instr.operator.as_ref();
-        let is_text_show = matches!(op, b"Tj" | b"TJ" | b"'" | b"\"");
-        if is_text_show {
-            let should_strip = probe.run_hits.get(run_idx).copied().unwrap_or(false);
-            run_idx += 1;
-            if should_strip {
-                // Preserve line-advance semantics for `'` and `"` without emitting text.
-                if op == b"'" || op == b"\"" {
-                    out.extend_from_slice(b"T*\n");
-                }
-                continue;
-            }
-        }
-        write_instruction(&instr, &mut out);
+    rewrite_ops_stream(
+        builder,
+        page.xref(),
+        page.operations(),
+        page.resources(),
+        &probe.runs,
+        &mut run_idx,
+        id_map,
+        &mut updated_xobjs,
+        &mut out,
+        0,
+    );
+    out.extend_from_slice(b"\nQ\n");
+
+    if !updated_xobjs.is_empty() {
+        crate::forms::add_page_xobjects(builder, page_id, updated_xobjs);
     }
 
     // Paint opaque redaction rectangles over the stripped regions.
@@ -205,7 +311,7 @@ fn rewrite_redacted_content<'a>(page: &'a Page<'a>, rects: &[Rect], color: [f32;
     let (base_w, base_h) = page.base_dimensions();
     let rot = page.rotation();
     let [r, g, b] = color;
-    let mut overlay = format!("\nq\n{r:.3} {g:.3} {b:.3} rg\n");
+    let mut overlay = format!("q\n{r:.3} {g:.3} {b:.3} rg\n");
     for rect in rects {
         let pdf_box = upright_rect_to_pdf_box(
             [
@@ -232,6 +338,270 @@ fn rewrite_redacted_content<'a>(page: &'a Page<'a>, rects: &[Rect], color: [f32;
     overlay.push_str("Q\n");
     out.extend_from_slice(overlay.as_bytes());
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_ops_stream<'a>(
+    builder: &mut PdfBuilder,
+    xref: &'a hayro::hayro_syntax::xref::XRef,
+    mut ops: UntypedIter<'a>,
+    resources: &Resources<'a>,
+    runs: &[Vec<GlyphHit>],
+    run_idx: &mut usize,
+    id_map: &mut HashMap<hayro::hayro_syntax::object::ObjectIdentifier, u32>,
+    updated_xobjs: &mut Vec<(Vec<u8>, PdfObj)>,
+    out: &mut Vec<u8>,
+    depth: usize,
+) -> bool {
+    let mut changed = false;
+    while let Some(instr) = ops.next() {
+        let op = instr.operator.as_ref();
+
+        // Descend into Form XObjects in pre-order to stay in sync with `interpret_page` and
+        // redact text living inside Form XObjects too.
+        if op == b"Do" && depth < 16 {
+            let xobj_name = instr.operands().next().and_then(|o| match o {
+                Object::Name(n) => Some(n.as_ref().to_vec()),
+                _ => None,
+            });
+            if let Some(name_bytes) = xobj_name
+                && let Some(form_stream) = resources.x_objects.get::<Stream<'a>>(&name_bytes)
+                && form_stream.dict().get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Form")
+                && let Ok(decoded) = form_stream.decoded()
+            {
+                let child_resources = form_stream
+                    .dict()
+                    .get::<Dict<'a>>(b"Resources")
+                    .map(Resources::new)
+                    .unwrap_or_else(|| resources.clone());
+                let mut form_out = Vec::with_capacity(decoded.len());
+                let mut child_xobjs = Vec::new();
+                let child_ops = UntypedIter::new(&decoded);
+                let form_changed = rewrite_ops_stream(
+                    builder,
+                    xref,
+                    child_ops,
+                    &child_resources,
+                    runs,
+                    run_idx,
+                    id_map,
+                    &mut child_xobjs,
+                    &mut form_out,
+                    depth + 1,
+                );
+                if form_changed || !child_xobjs.is_empty() {
+                    let mut form_dict =
+                        match builder.import_dict(xref, form_stream.dict(), id_map, false) {
+                            PdfObj::Dict(d) => d,
+                            _ => Vec::new(),
+                        };
+                    form_dict.retain(|(k, _)| {
+                        !matches!(k.as_slice(), b"Length" | b"Filter" | b"DecodeParms")
+                    });
+                    if !child_xobjs.is_empty() {
+                        let mut form_obj = PdfObj::Dict(form_dict);
+                        let mut res = form_obj
+                            .dict_get(b"Resources")
+                            .and_then(|r| builder.resolve(r))
+                            .cloned()
+                            .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
+                        let mut xobjs = res
+                            .dict_get(b"XObject")
+                            .and_then(|x| builder.resolve(x))
+                            .cloned()
+                            .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
+                        for (k, v) in child_xobjs {
+                            xobjs.dict_set(&k, v);
+                        }
+                        res.dict_set(b"XObject", xobjs);
+                        form_obj.dict_set(b"Resources", res);
+                        form_dict = match form_obj {
+                            PdfObj::Dict(d) => d,
+                            _ => Vec::new(),
+                        };
+                    }
+                    let new_form_id = builder.add_flate_stream(form_dict, &form_out);
+                    let unique_name = format!("QRedF{new_form_id}").into_bytes();
+                    updated_xobjs.push((unique_name.clone(), PdfObj::Ref(new_form_id)));
+                    out.push(b'/');
+                    out.extend_from_slice(&unique_name);
+                    out.extend_from_slice(b" Do\n");
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+
+        let is_text_show = matches!(op, b"Tj" | b"TJ" | b"'" | b"\"");
+        if is_text_show && instruction_has_text_bytes(&instr, op) {
+            let hits = runs.get(*run_idx).map(Vec::as_slice).unwrap_or(&[]);
+            *run_idx += 1;
+            let any_hit = hits.iter().any(|g| g.hit);
+            if any_hit {
+                changed = true;
+                let all_hit = !hits.is_empty() && hits.iter().all(|g| g.hit);
+                if all_hit {
+                    if op == b"'" || op == b"\"" {
+                        out.extend_from_slice(b"T*\n");
+                    } else {
+                        let total_adv: f64 = hits.iter().map(|g| g.advance_1000).sum();
+                        if total_adv > 0.0 {
+                            let _ = writeln!(out, "[{:.1}] TJ", -total_adv);
+                        }
+                    }
+                    continue;
+                }
+                if rewrite_partial_text_instruction(&instr, op, hits, out) {
+                    continue;
+                }
+                // Fallback for multi-byte CID fonts where byte boundaries don't match glyph count:
+                // strip the whole run to guarantee redacted text is never leaked.
+                if op == b"'" || op == b"\"" {
+                    out.extend_from_slice(b"T*\n");
+                }
+                continue;
+            }
+        }
+        write_instruction(&instr, out);
+    }
+    changed
+}
+
+fn instruction_has_text_bytes(instr: &Instruction<'_, '_>, op: &[u8]) -> bool {
+    match op {
+        b"Tj" | b"'" | b"\"" => instr
+            .operands()
+            .any(|o| matches!(o, Object::String(s) if !s.as_bytes().is_empty())),
+        b"TJ" => instr.operands().any(|o| match o {
+            Object::Array(arr) => arr
+                .iter::<Object<'_>>()
+                .any(|item| matches!(item, Object::String(s) if !s.as_bytes().is_empty())),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+/// Rewrite a partially-redacted `Tj`/`TJ`/`'`/`"` instruction into a `TJ` array keeping only
+/// non-hitting glyphs and replacing hitting glyphs with negative advance offsets.
+/// Returns `true` if successfully rewritten, `false` if byte-to-glyph mapping is ambiguous.
+fn rewrite_partial_text_instruction(
+    instr: &Instruction<'_, '_>,
+    op: &[u8],
+    hits: &[GlyphHit],
+    out: &mut Vec<u8>,
+) -> bool {
+    let operands: Vec<&Object<'_>> = instr.operands().collect();
+    match op {
+        b"Tj" | b"'" | b"\"" => {
+            let Some(Object::String(s)) = operands.last().copied() else {
+                return false;
+            };
+            let bytes = s.as_bytes();
+            if bytes.len() != hits.len() {
+                return false;
+            }
+            if op == b"\"" && operands.len() >= 3 {
+                write_syntax_object(operands[0], out);
+                out.extend_from_slice(b" Tw ");
+                write_syntax_object(operands[1], out);
+                out.extend_from_slice(b" Tc\nT*\n");
+            } else if op == b"'" {
+                out.extend_from_slice(b"T*\n");
+            }
+            out.push(b'[');
+            emit_filtered_string_into_tj(bytes, hits, out);
+            out.extend_from_slice(b"] TJ\n");
+            true
+        }
+        b"TJ" => {
+            let Some(Object::Array(arr)) = operands.last().copied() else {
+                return false;
+            };
+            let items: Vec<Object<'_>> = arr.iter::<Object<'_>>().collect();
+            let total_bytes: usize = items
+                .iter()
+                .filter_map(|o| match o {
+                    Object::String(s) => Some(s.as_bytes().len()),
+                    _ => None,
+                })
+                .sum();
+            if total_bytes != hits.len() {
+                return false;
+            }
+            out.push(b'[');
+            let mut cursor = 0usize;
+            for item in &items {
+                match item {
+                    Object::String(s) => {
+                        let bytes = s.as_bytes();
+                        let slice = &hits[cursor..cursor + bytes.len()];
+                        cursor += bytes.len();
+                        emit_filtered_string_into_tj(bytes, slice, out);
+                    }
+                    Object::Number(n) => {
+                        out.push(b' ');
+                        write_syntax_object(&Object::Number(*n), out);
+                    }
+                    _ => {}
+                }
+            }
+            out.extend_from_slice(b"] TJ\n");
+            true
+        }
+        _ => false,
+    }
+}
+
+fn emit_filtered_string_into_tj(bytes: &[u8], hits: &[GlyphHit], out: &mut Vec<u8>) {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if hits[i].hit {
+            let mut gap = 0.0;
+            while i < bytes.len() && hits[i].hit {
+                gap += hits[i].advance_1000;
+                i += 1;
+            }
+            if gap > 0.0 {
+                let _ = write!(out, " {:.1}", -gap);
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && !hits[i].hit {
+                i += 1;
+            }
+            out.push(b' ');
+            write_raw_pdf_string(&bytes[start..i], out);
+        }
+    }
+}
+
+fn write_raw_pdf_string(bytes: &[u8], out: &mut Vec<u8>) {
+    let printable = bytes
+        .iter()
+        .all(|&b| (0x20..=0x7E).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'));
+    if printable {
+        out.push(b'(');
+        for &b in bytes {
+            match b {
+                b'(' | b')' | b'\\' => {
+                    out.push(b'\\');
+                    out.push(b);
+                }
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                b'\t' => out.extend_from_slice(b"\\t"),
+                _ => out.push(b),
+            }
+        }
+        out.push(b')');
+    } else {
+        out.push(b'<');
+        for &b in bytes {
+            let _ = write!(out, "{b:02X}");
+        }
+        out.push(b'>');
+    }
 }
 
 fn write_instruction(instr: &Instruction<'_, '_>, out: &mut Vec<u8>) {
@@ -262,7 +632,13 @@ fn write_syntax_object(obj: &Object<'_>, out: &mut Vec<u8>) {
         Object::Name(n) => {
             out.push(b'/');
             for &b in n.as_ref() {
-                if b <= 0x20 || b >= 0x7F || matches!(b, b'#' | b'/' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'%') {
+                if b <= 0x20
+                    || b >= 0x7F
+                    || matches!(
+                        b,
+                        b'#' | b'/' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'%'
+                    )
+                {
                     out.extend_from_slice(format!("#{b:02X}").as_bytes());
                 } else {
                     out.push(b);

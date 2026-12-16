@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
+use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::object::dict::keys::{
     ACRO_FORM, ANNOTS, AS, FF, FIELDS, FT, KIDS, P, RECT, T, V,
 };
 use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Rect};
-use hayro::hayro_syntax::Pdf;
 
 use crate::ops::{
     SaveOptions, build_info_dict, decode_pdf_text, encode_pdf_text, read_metadata,
@@ -113,7 +113,8 @@ fn collect_fields(
     let ft: Option<&[u8]> = ft_name.as_deref().or(inherited_ft);
     let ff = dict.get::<i64>(FF).unwrap_or(inherited_ff);
 
-    // Check if /Kids contains non-widget child fields.
+    // Check if /Kids contains non-widget child fields vs widget annotations.
+    let mut widget_kids = Vec::new();
     if let Some(kids) = dict.get::<Array<'_>>(KIDS) {
         let mut child_dicts = Vec::new();
         let mut has_named_kids = false;
@@ -146,18 +147,24 @@ fn collect_fields(
             }
             return;
         }
+        widget_kids = child_dicts;
     }
 
     let kind = classify_field(ft, ff).to_string();
     let value = read_field_value(dict, &kind);
-    let page = dict
-        .get_ref(P)
-        .and_then(|r| page_id_map.get(&ObjectIdentifier::from(r)).copied())
-        .or_else(|| dict.obj_id().and_then(|id| widget_page_map.get(&id).copied()));
-    let rect = dict.get::<Rect>(RECT).and_then(|r| {
-        let p = page.and_then(|idx| pdf.pages().get(idx))?;
-        Some(pdf_rect_to_upright(r, p))
-    });
+    let page_of = |d: &Dict<'_>| {
+        d.get_ref(P)
+            .and_then(|r| page_id_map.get(&ObjectIdentifier::from(r)).copied())
+            .or_else(|| d.obj_id().and_then(|id| widget_page_map.get(&id).copied()))
+    };
+    let page = page_of(dict).or_else(|| widget_kids.iter().find_map(page_of));
+    let rect = dict
+        .get::<Rect>(RECT)
+        .or_else(|| widget_kids.iter().find_map(|w| w.get::<Rect>(RECT)))
+        .and_then(|r| {
+            let p = page.and_then(|idx| pdf.pages().get(idx))?;
+            Some(pdf_rect_to_upright(r, p))
+        });
 
     out.push(FormField {
         name: full_name,
@@ -231,13 +238,24 @@ pub fn fill_form(
         (b"BaseFont".to_vec(), PdfObj::name(b"Helvetica")),
     ]));
 
-    // Locate /AcroForm /Fields object IDs.
-    let acroform_ref = builder
+    // Locate /AcroForm (either indirect ref or inline dict on /Catalog).
+    let acroform_id = match builder
         .get(root_id)
         .and_then(|c| c.dict_get(b"AcroForm"))
-        .and_then(|v| v.as_ref());
+        .cloned()
+    {
+        Some(PdfObj::Ref(id)) => Some(id),
+        Some(inline_dict @ PdfObj::Dict(_)) => {
+            let promoted = builder.add(inline_dict);
+            if let Some(root) = builder.get_mut(root_id) {
+                root.dict_set(b"AcroForm", PdfObj::Ref(promoted));
+            }
+            Some(promoted)
+        }
+        _ => None,
+    };
 
-    if let Some(af_id) = acroform_ref {
+    if let Some(af_id) = acroform_id {
         let field_ids: Vec<u32> = builder
             .get(af_id)
             .and_then(|af| af.dict_get(b"Fields"))
@@ -376,8 +394,13 @@ fn update_field_recursive(
                 new_val.trim().to_ascii_lowercase().as_str(),
                 "true" | "yes" | "1" | "on" | "checked"
             );
+            // Detect existing non-/Off appearance state name if present, else default to /Yes.
+            let on_name: Vec<u8> = target_widgets
+                .iter()
+                .find_map(|&wid| detect_on_state_name(builder, wid))
+                .unwrap_or_else(|| b"Yes".to_vec());
             let state_name: Vec<u8> = if checked {
-                b"Yes".to_vec()
+                on_name.clone()
             } else {
                 b"Off".to_vec()
             };
@@ -398,12 +421,35 @@ fn update_field_recursive(
                             PdfObj::Dict(vec![(
                                 b"N".to_vec(),
                                 PdfObj::Dict(vec![
-                                    (b"Yes".to_vec(), PdfObj::Ref(yes_ap)),
+                                    (on_name.clone(), PdfObj::Ref(yes_ap)),
                                     (b"Off".to_vec(), PdfObj::Ref(off_ap)),
                                 ]),
                             )]),
                         );
                     }
+                }
+            }
+        }
+        "radio" => {
+            let trimmed = new_val.trim();
+            let chosen_name: Vec<u8> = if trimmed.is_empty() {
+                b"Off".to_vec()
+            } else {
+                trimmed.trim_start_matches('/').as_bytes().to_vec()
+            };
+            if let Some(fobj) = builder.get_mut(field_id) {
+                fobj.dict_set(b"V", PdfObj::Name(chosen_name.clone()));
+            }
+            for wid in target_widgets {
+                let widget_on = detect_on_state_name(builder, wid);
+                let is_selected = widget_on.as_deref() == Some(chosen_name.as_slice());
+                let widget_state = if is_selected {
+                    chosen_name.clone()
+                } else {
+                    b"Off".to_vec()
+                };
+                if let Some(wobj) = builder.get_mut(wid) {
+                    wobj.dict_set(b"AS", PdfObj::Name(widget_state));
                 }
             }
         }
@@ -413,6 +459,18 @@ fn update_field_recursive(
             }
         }
     }
+}
+
+fn detect_on_state_name(builder: &PdfBuilder, widget_id: u32) -> Option<Vec<u8>> {
+    let ap = builder
+        .get(widget_id)?
+        .dict_get(b"AP")
+        .and_then(|v| builder.resolve(v))?;
+    let n = ap.dict_get(b"N").and_then(|v| builder.resolve(v))?;
+    let dict = n.as_dict()?;
+    dict.iter()
+        .find(|(k, _)| k.as_slice() != b"Off")
+        .map(|(k, _)| k.clone())
 }
 
 fn build_text_appearance(
@@ -507,34 +565,57 @@ fn flatten_page_widgets(builder: &mut PdfBuilder, page_id: u32) {
             kept_annots.push(annot_ref);
             continue;
         };
-        let is_widget = matches!(annot.dict_get(b"Subtype"), Some(PdfObj::Name(n)) if n == b"Widget");
+        let is_widget =
+            matches!(annot.dict_get(b"Subtype"), Some(PdfObj::Name(n)) if n == b"Widget");
         if !is_widget {
             kept_annots.push(annot_ref);
             continue;
         }
-        // Resolve /AP /N (either direct stream ref or state dict keyed by /AS).
-        let ap_stream_id = annot.dict_get(b"AP").and_then(|ap| builder.resolve(ap)).and_then(|ap| {
-            let n = ap.dict_get(b"N")?;
-            if let Some(id) = n.as_ref() {
-                if matches!(builder.get(id), Some(PdfObj::Stream { .. })) {
+        // Resolve /AP /N (either direct stream ref, indirect state dict, or inline state dict).
+        let ap_stream_id = annot
+            .dict_get(b"AP")
+            .and_then(|ap| builder.resolve(ap))
+            .and_then(|ap| {
+                let n = ap.dict_get(b"N")?;
+                if let Some(id) = n.as_ref()
+                    && matches!(builder.get(id), Some(PdfObj::Stream { .. }))
+                {
                     return Some(id);
                 }
+                let state_dict = builder.resolve(n)?;
                 let state = match annot.dict_get(b"AS") {
                     Some(PdfObj::Name(s)) => s.as_slice(),
                     _ => b"Yes",
                 };
-                return builder.get(id)?.dict_get(state)?.as_ref();
-            }
-            None
-        });
+                state_dict.dict_get(state)?.as_ref()
+            });
 
         if let (Some(ap_id), Some(rect)) = (ap_stream_id, extract_rect_from_obj(Some(&annot))) {
             let x0 = rect[0].min(rect[2]);
             let y0 = rect[1].min(rect[3]);
+            let rw = (rect[2] - rect[0]).abs();
+            let rh = (rect[3] - rect[1]).abs();
+            let (sx, sy, tx, ty) = match extract_bbox_from_obj(builder.get(ap_id)) {
+                Some([bx0, by0, bx1, by1]) => {
+                    let bw = (bx1 - bx0).abs();
+                    let bh = (by1 - by0).abs();
+                    if bw > 1e-4 && bh > 1e-4 && rw > 1e-4 && rh > 1e-4 {
+                        let sx = rw / bw;
+                        let sy = rh / bh;
+                        (sx, sy, x0 - bx0.min(bx1) * sx, y0 - by0.min(by1) * sy)
+                    } else {
+                        (1.0, 1.0, x0, y0)
+                    }
+                }
+                None => (1.0, 1.0, x0, y0),
+            };
             let xname = format!("QFlat{counter}");
             counter += 1;
             xobj_entries.push((xname.as_bytes().to_vec(), PdfObj::Ref(ap_id)));
-            let _ = writeln!(draw_ops, "q 1 0 0 1 {x0:.2} {y0:.2} cm /{xname} Do Q");
+            let _ = writeln!(
+                draw_ops,
+                "q {sx:.4} 0 0 {sy:.4} {tx:.2} {ty:.2} cm /{xname} Do Q"
+            );
         }
     }
 
@@ -561,23 +642,58 @@ pub(crate) fn append_content_stream(builder: &mut PdfBuilder, page_id: u32, stre
     let new_contents = match existing {
         None => PdfObj::Ref(stream_id),
         Some(PdfObj::Ref(r)) => {
+            let q_open = builder.add(PdfObj::Stream {
+                dict: Vec::new(),
+                data: b"q\n".to_vec(),
+            });
+            let q_close = builder.add(PdfObj::Stream {
+                dict: Vec::new(),
+                data: b"\nQ\n".to_vec(),
+            });
+            let mut next = vec![PdfObj::Ref(q_open)];
             if let Some(PdfObj::Array(arr)) = builder.get(r).cloned() {
-                let mut next = arr;
-                next.push(PdfObj::Ref(stream_id));
-                PdfObj::Array(next)
+                next.extend(arr);
             } else {
-                PdfObj::Array(vec![PdfObj::Ref(r), PdfObj::Ref(stream_id)])
+                next.push(PdfObj::Ref(r));
             }
+            next.push(PdfObj::Ref(q_close));
+            next.push(PdfObj::Ref(stream_id));
+            PdfObj::Array(next)
         }
-        Some(PdfObj::Array(mut arr)) => {
-            arr.push(PdfObj::Ref(stream_id));
-            PdfObj::Array(arr)
+        Some(PdfObj::Array(arr)) => {
+            let q_open = builder.add(PdfObj::Stream {
+                dict: Vec::new(),
+                data: b"q\n".to_vec(),
+            });
+            let q_close = builder.add(PdfObj::Stream {
+                dict: Vec::new(),
+                data: b"\nQ\n".to_vec(),
+            });
+            let mut next = Vec::with_capacity(arr.len() + 3);
+            next.push(PdfObj::Ref(q_open));
+            next.extend(arr);
+            next.push(PdfObj::Ref(q_close));
+            next.push(PdfObj::Ref(stream_id));
+            PdfObj::Array(next)
         }
         _ => PdfObj::Ref(stream_id),
     };
     if let Some(pobj) = builder.get_mut(page_id) {
         pobj.dict_set(b"Contents", new_contents);
     }
+}
+
+fn extract_bbox_from_obj(obj: Option<&PdfObj>) -> Option<[f64; 4]> {
+    let arr = obj?.dict_get(b"BBox")?.as_array()?;
+    if arr.len() < 4 {
+        return None;
+    }
+    Some([
+        arr[0].as_f64()?,
+        arr[1].as_f64()?,
+        arr[2].as_f64()?,
+        arr[3].as_f64()?,
+    ])
 }
 
 pub(crate) fn add_page_xobjects(
@@ -625,10 +741,7 @@ fn extract_rect_from_obj(obj: Option<&PdfObj>) -> Option<[f64; 4]> {
     ])
 }
 
-pub(crate) fn pdf_rect_to_upright(
-    r: Rect,
-    page: &hayro::hayro_syntax::page::Page<'_>,
-) -> [f32; 4] {
+pub(crate) fn pdf_rect_to_upright(r: Rect, page: &hayro::hayro_syntax::page::Page<'_>) -> [f32; 4] {
     let cb = page.intersected_crop_box();
     let (base_w, base_h) = page.base_dimensions();
     let rot = rotation_to_degrees(page.rotation());
@@ -638,24 +751,14 @@ pub(crate) fn pdf_rect_to_upright(
     let y1 = r.y1 - cb.y0;
     let (ux0, uy0, ux1, uy1) = match rot {
         90 => (y0, x0, y1, x1),
-        180 => (
-            f64::from(base_w) - x1,
-            y0,
-            f64::from(base_w) - x0,
-            y1,
-        ),
+        180 => (f64::from(base_w) - x1, y0, f64::from(base_w) - x0, y1),
         270 => (
             f64::from(base_h) - y1,
             f64::from(base_w) - x1,
             f64::from(base_h) - y0,
             f64::from(base_w) - x0,
         ),
-        _ => (
-            x0,
-            f64::from(base_h) - y1,
-            x1,
-            f64::from(base_h) - y0,
-        ),
+        _ => (x0, f64::from(base_h) - y1, x1, f64::from(base_h) - y0),
     };
     let min_x = ux0.min(ux1);
     let min_y = uy0.min(uy1);

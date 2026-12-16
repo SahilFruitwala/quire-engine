@@ -74,6 +74,8 @@ export interface AnnotationInfo {
   kind: string;
   rect: [number, number, number, number];
   contents: string;
+  uri: string | null;
+  destPage: number | null;
 }
 
 export type NewAnnotation =
@@ -89,6 +91,10 @@ export interface TextStamp {
   y: number;
   size?: number;
   color?: [number, number, number];
+  /** Opacity in `0..=1` (defaults to `1`). */
+  opacity?: number;
+  /** Counter-clockwise rotation angle in degrees (defaults to `0`). */
+  rotation?: number;
 }
 
 export interface ImageStamp {
@@ -127,6 +133,7 @@ export declare class EngineDocument {
   cropPage(page: number, rect: [number, number, number, number], options?: SaveOptions): Uint8Array;
   insertBlankPage(at: number, width: number, height: number, options?: SaveOptions): Uint8Array;
   setMetadata(meta: Partial<Metadata>, options?: SaveOptions): Uint8Array;
+  setOutline(items: OutlineItem[], options?: SaveOptions): Uint8Array;
   fillForm(values: Record<string, string>, options?: SaveOptions & { flatten?: boolean }): Uint8Array;
   addAnnotation(page: number, annot: NewAnnotation, options?: SaveOptions): Uint8Array;
   deleteAnnotation(page: number, annotIndex: number, options?: SaveOptions): Uint8Array;
@@ -140,3 +147,4 @@ export declare class EngineDocument {
 export declare function init(input?: RequestInfo | URL | Response | BufferSource | WebAssembly.Module): Promise<void>;
 export declare function open(data: Uint8Array | ArrayBuffer, options?: OpenOptions): EngineDocument;
 export declare function merge(inputs: MergeInput[], options?: SaveOptions): Uint8Array;
+export declare function createBlank(width?: number, height?: number): Uint8Array;

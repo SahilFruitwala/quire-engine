@@ -4,7 +4,9 @@ use wasm_bindgen::prelude::*;
 
 use crate::annots::{ImageStamp, NewAnnotation, TextStamp, annotations_to_json};
 use crate::forms::form_fields_to_json;
-use crate::ops::{Metadata, SaveOptions, metadata_to_json, outline_to_json, search_matches_to_json};
+use crate::ops::{
+    Metadata, OutlineItem, SaveOptions, metadata_to_json, outline_to_json, search_matches_to_json,
+};
 use crate::text::text_items_to_json;
 use crate::{Document, EngineError, RenderedPage};
 
@@ -112,9 +114,7 @@ impl WasmDocument {
     }
 
     pub fn save(&self, compress: bool) -> Result<Vec<u8>, JsValue> {
-        self.inner
-            .save(SaveOptions { compress })
-            .map_err(to_js_err)
+        self.inner.save(SaveOptions { compress }).map_err(to_js_err)
     }
 
     #[wasm_bindgen(js_name = extractPages)]
@@ -241,6 +241,8 @@ impl WasmDocument {
         r: f32,
         g: f32,
         b: f32,
+        opacity: f32,
+        rotation: f32,
         compress: bool,
     ) -> Result<Vec<u8>, JsValue> {
         let stamp = TextStamp {
@@ -249,9 +251,30 @@ impl WasmDocument {
             y,
             size,
             color: [r, g, b],
+            opacity,
+            rotation,
         };
         self.inner
             .stamp_text(page, &stamp, SaveOptions { compress })
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = setOutline)]
+    pub fn set_outline(
+        &self,
+        titles: Vec<String>,
+        pages: &[i32],
+        depths: &[u32],
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        if titles.len() != pages.len() || titles.len() != depths.len() {
+            return Err(to_js_err(EngineError::InvalidArgument(
+                "outline titles, pages, and depths lengths must match".to_string(),
+            )));
+        }
+        let items = rebuild_outline_from_flat(&titles, pages, depths);
+        self.inner
+            .set_outline(&items, SaveOptions { compress })
             .map_err(to_js_err)
     }
 
@@ -446,4 +469,52 @@ impl WasmMerger {
             .collect();
         Document::merge(&refs, SaveOptions { compress }).map_err(to_js_err)
     }
+}
+
+#[wasm_bindgen(js_name = createBlankPdf)]
+pub fn create_blank_pdf(width: f32, height: f32) -> Result<Vec<u8>, JsValue> {
+    Document::create_blank(width, height).map_err(to_js_err)
+}
+
+fn rebuild_outline_from_flat(titles: &[String], pages: &[i32], depths: &[u32]) -> Vec<OutlineItem> {
+    fn build_at(
+        titles: &[String],
+        pages: &[i32],
+        depths: &[u32],
+        idx: &mut usize,
+        min_depth: u32,
+    ) -> Vec<OutlineItem> {
+        let mut out: Vec<OutlineItem> = Vec::new();
+        while *idx < titles.len() && depths[*idx] >= min_depth {
+            let cur_depth = depths[*idx];
+            if cur_depth > min_depth && !out.is_empty() {
+                let children = build_at(titles, pages, depths, idx, cur_depth);
+                if let Some(last) = out.last_mut() {
+                    last.children.extend(children);
+                }
+                continue;
+            }
+            let title = titles[*idx].clone();
+            let page = if pages[*idx] >= 0 {
+                Some(pages[*idx] as usize)
+            } else {
+                None
+            };
+            *idx += 1;
+            let children = if *idx < titles.len() && depths[*idx] > cur_depth {
+                build_at(titles, pages, depths, idx, cur_depth + 1)
+            } else {
+                Vec::new()
+            };
+            out.push(OutlineItem {
+                title,
+                page,
+                children,
+            });
+        }
+        out
+    }
+
+    let mut idx = 0;
+    build_at(titles, pages, depths, &mut idx, 0)
 }
