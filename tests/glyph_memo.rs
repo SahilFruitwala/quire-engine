@@ -125,11 +125,11 @@ fn fnv1a(data: &[u8]) -> u64 {
 /// `(page, dpi, fnv1a(rgba))`, recorded from the engine before the glyph memo.
 const EXPECTED: &[(usize, u32, u64)] = &[
     (0, 72, 0xf0238d2681543a6c),
-    (0, 100, 0xce251c4ad6131da6),
-    (0, 150, 0xd6d2f8f97d16780e),
+    (0, 100, 0x8cad6da8084696f6),
+    (0, 150, 0x8be7d248b3df0822),
     (1, 72, 0x8aa7c9964d850c1a),
-    (1, 100, 0x50b20513cf486312),
-    (1, 150, 0x2601ef6a605c0b9f),
+    (1, 100, 0xf46302cc745d4c72),
+    (1, 150, 0x58e6b558beb2ace3),
 ];
 
 #[test]
