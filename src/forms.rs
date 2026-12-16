@@ -9,6 +9,7 @@ use hayro::hayro_syntax::object::dict::keys::{
 };
 use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Rect};
 
+use crate::fonts::FontEmbedder;
 use crate::ops::{
     SaveOptions, build_info_dict, decode_pdf_text, encode_pdf_text, read_metadata,
     rotation_to_degrees,
@@ -217,6 +218,7 @@ pub fn fill_form(
     doc: &Document,
     values: &[(String, String)],
     flatten: bool,
+    font: Option<&[u8]>,
     opts: SaveOptions,
 ) -> Result<Vec<u8>, EngineError> {
     let pdf = doc.pdf();
@@ -237,6 +239,10 @@ pub fn fill_form(
         (b"Subtype".to_vec(), PdfObj::name(b"Type1")),
         (b"BaseFont".to_vec(), PdfObj::name(b"Helvetica")),
     ]));
+    // Optional embedded Unicode font (subset written once, after all appearances are built).
+    let mut embedded = font
+        .map(|bytes| FontEmbedder::new(&mut builder, bytes))
+        .transpose()?;
 
     // Locate /AcroForm (either indirect ref or inline dict on /Catalog).
     let acroform_id = match builder
@@ -265,12 +271,26 @@ pub fn fill_form(
             .unwrap_or_default();
 
         for fid in field_ids {
-            update_field_recursive(&mut builder, fid, "", None, 0, &value_map, helv_id, 0);
+            update_field_recursive(
+                &mut builder,
+                fid,
+                "",
+                None,
+                0,
+                &value_map,
+                helv_id,
+                &mut embedded,
+                0,
+            );
         }
 
         if let Some(af) = builder.get_mut(af_id) {
             af.dict_set(b"NeedAppearances", PdfObj::Bool(false));
         }
+    }
+
+    if let Some(font) = embedded.filter(FontEmbedder::is_used) {
+        font.finish(&mut builder)?;
     }
 
     if flatten {
@@ -302,6 +322,7 @@ fn update_field_recursive(
     inherited_ff: i64,
     value_map: &HashMap<&str, &str>,
     helv_id: u32,
+    embedded: &mut Option<FontEmbedder>,
     depth: usize,
 ) {
     if depth > 32 {
@@ -353,6 +374,7 @@ fn update_field_recursive(
                 ff,
                 value_map,
                 helv_id,
+                embedded,
                 depth + 1,
             );
         }
@@ -379,7 +401,8 @@ fn update_field_recursive(
                 if let Some(rect) = extract_rect_from_obj(builder.get(wid)) {
                     let w = (rect[2] - rect[0]).abs().max(1.0);
                     let h = (rect[3] - rect[1]).abs().max(1.0);
-                    let ap_id = build_text_appearance(builder, w, h, new_val, helv_id);
+                    let ap_id =
+                        build_text_appearance(builder, w, h, new_val, helv_id, embedded.as_mut());
                     if let Some(wobj) = builder.get_mut(wid) {
                         wobj.dict_set(
                             b"AP",
@@ -479,16 +502,28 @@ fn build_text_appearance(
     h: f64,
     text: &str,
     helv_id: u32,
+    embedded: Option<&mut FontEmbedder>,
 ) -> u32 {
-    let font_size = (h * 0.65).clamp(6.0, 14.0);
+    let mut font_size = (h * 0.65).clamp(6.0, 14.0);
+    let (shown, font_id) = match embedded {
+        Some(e) => {
+            // Shrink to fit the field width using the embedded font's real advance widths.
+            let avail = (w - 4.0).max(1.0);
+            let text_w = f64::from(e.measure(text, font_size as f32));
+            if text_w > avail {
+                font_size = (font_size * avail / text_w).max(4.0);
+            }
+            (e.encode(text), e.font_id())
+        }
+        None => (format!("({})", escape_pdf_literal(text)), helv_id),
+    };
     let baseline_y = ((h - font_size) * 0.5 + font_size * 0.2).max(1.0);
-    let escaped = escape_pdf_literal(text);
     let stream = format!(
-        "/Tx BMC\nq\n0 0 {w:.2} {h:.2} re W n\nBT\n/Helv {font_size:.2} Tf\n0 g\n2 {baseline_y:.2} Td\n({escaped}) Tj\nET\nQ\nEMC\n"
+        "/Tx BMC\nq\n0 0 {w:.2} {h:.2} re W n\nBT\n/Helv {font_size:.2} Tf\n0 g\n2 {baseline_y:.2} Td\n{shown} Tj\nET\nQ\nEMC\n"
     );
     let resources = PdfObj::Dict(vec![(
         b"Font".to_vec(),
-        PdfObj::Dict(vec![(b"Helv".to_vec(), PdfObj::Ref(helv_id))]),
+        PdfObj::Dict(vec![(b"Helv".to_vec(), PdfObj::Ref(font_id))]),
     )]);
     builder.add_flate_stream(
         vec![

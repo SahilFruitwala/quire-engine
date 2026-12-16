@@ -205,6 +205,7 @@ impl WasmDocument {
         values: Vec<String>,
         flatten: bool,
         compress: bool,
+        font: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, JsValue> {
         if names.len() != values.len() {
             return Err(to_js_err(EngineError::InvalidArgument(
@@ -213,7 +214,7 @@ impl WasmDocument {
         }
         let pairs: Vec<(String, String)> = names.into_iter().zip(values).collect();
         self.inner
-            .fill_form(&pairs, flatten, SaveOptions { compress })
+            .fill_form_with_font(&pairs, flatten, font.as_deref(), SaveOptions { compress })
             .map_err(to_js_err)
     }
 
@@ -244,6 +245,7 @@ impl WasmDocument {
         opacity: f32,
         rotation: f32,
         compress: bool,
+        font: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, JsValue> {
         let stamp = TextStamp {
             text,
@@ -255,7 +257,7 @@ impl WasmDocument {
             rotation,
         };
         self.inner
-            .stamp_text(page, &stamp, SaveOptions { compress })
+            .stamp_text_with_font(page, &stamp, font.as_deref(), SaveOptions { compress })
             .map_err(to_js_err)
     }
 
@@ -350,6 +352,7 @@ impl WasmDocument {
         text: Option<String>,
         size: f32,
         compress: bool,
+        font: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, JsValue> {
         let annot = match kind {
             "highlight" => NewAnnotation::Highlight {
@@ -391,7 +394,7 @@ impl WasmDocument {
             }
         };
         self.inner
-            .add_annotations(page, &[annot], SaveOptions { compress })
+            .add_annotations_with_font(page, &[annot], font.as_deref(), SaveOptions { compress })
             .map_err(to_js_err)
     }
 

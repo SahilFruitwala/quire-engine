@@ -5,6 +5,7 @@
 pub mod annots;
 pub mod attachments;
 pub mod encrypt;
+pub mod fonts;
 pub mod forms;
 pub mod labels;
 pub mod ops;
@@ -67,6 +68,8 @@ pub enum EngineError {
     PageOutOfRange { page: usize, count: usize },
     /// Invalid render parameters (e.g., non-positive DPI or target dimensions overflow).
     InvalidArgument(String),
+    /// Supplied font bytes are not a usable TrueType (`glyf`) font.
+    InvalidFont(String),
 }
 
 impl EngineError {
@@ -78,6 +81,7 @@ impl EngineError {
             Self::InvalidPdf(_) => "invalid-pdf",
             Self::PageOutOfRange { .. } => "page-out-of-range",
             Self::InvalidArgument(_) => "invalid-argument",
+            Self::InvalidFont(_) => "invalid-font",
         }
     }
 }
@@ -92,6 +96,7 @@ impl fmt::Display for EngineError {
                 write!(f, "page index {page} out of range (page count: {count})")
             }
             Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Self::InvalidFont(msg) => write!(f, "invalid font: {msg}"),
         }
     }
 }
@@ -303,7 +308,19 @@ impl Document {
         flatten: bool,
         opts: SaveOptions,
     ) -> Result<Vec<u8>, EngineError> {
-        forms::fill_form(self, values, flatten, opts)
+        forms::fill_form(self, values, flatten, None, opts)
+    }
+
+    /// Like [`fill_form`](Self::fill_form), but regenerated text appearances use the supplied
+    /// TrueType font (embedded as a subset) so non-Latin values render and extract correctly.
+    pub fn fill_form_with_font(
+        &self,
+        values: &[(String, String)],
+        flatten: bool,
+        font: Option<&[u8]>,
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        forms::fill_form(self, values, flatten, font, opts)
     }
 
     /// Read annotations on a 0-based page.
@@ -318,7 +335,19 @@ impl Document {
         new_annots: &[NewAnnotation],
         opts: SaveOptions,
     ) -> Result<Vec<u8>, EngineError> {
-        annots::add_annotations(self, page_index, new_annots, opts)
+        annots::add_annotations(self, page_index, new_annots, None, opts)
+    }
+
+    /// Like [`add_annotations`](Self::add_annotations), but `FreeText` appearances use the supplied
+    /// TrueType font (embedded as a subset) for full-Unicode text.
+    pub fn add_annotations_with_font(
+        &self,
+        page_index: usize,
+        new_annots: &[NewAnnotation],
+        font: Option<&[u8]>,
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        annots::add_annotations(self, page_index, new_annots, font, opts)
     }
 
     /// Delete annotation at `annot_index` on a 0-based page.
@@ -338,7 +367,19 @@ impl Document {
         stamp: &TextStamp,
         opts: SaveOptions,
     ) -> Result<Vec<u8>, EngineError> {
-        annots::stamp_text(self, page_index, stamp, opts)
+        annots::stamp_text(self, page_index, stamp, None, opts)
+    }
+
+    /// Like [`stamp_text`](Self::stamp_text), but draws with the supplied TrueType font (embedded
+    /// as a subset) so non-Latin text renders and extracts correctly.
+    pub fn stamp_text_with_font(
+        &self,
+        page_index: usize,
+        stamp: &TextStamp,
+        font: Option<&[u8]>,
+        opts: SaveOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        annots::stamp_text(self, page_index, stamp, font, opts)
     }
 
     /// Embed a JPEG or PNG image onto a 0-based page.

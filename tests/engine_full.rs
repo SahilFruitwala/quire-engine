@@ -905,3 +905,173 @@ fn inspect_digital_signature_fields() {
     assert!(!sigs[1].signed);
     assert_eq!(sigs[1].contents_len, 0);
 }
+
+const DEJAVU_PATH: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+const UNICODE_SAMPLE: &str = "Héllo Привет Ωμέγα";
+
+/// Load DejaVu Sans, or `None` (skip the test) when the font is not installed.
+fn dejavu_font() -> Option<Vec<u8>> {
+    match std::fs::read(DEJAVU_PATH) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => {
+            eprintln!("skipping: {DEJAVU_PATH} not found");
+            None
+        }
+    }
+}
+
+fn assert_unicode_searchable(doc: &Document) {
+    for needle in [UNICODE_SAMPLE, "Héllo", "Привет", "Ωμέγα"] {
+        assert!(
+            !doc.search(needle, true).expect("search").is_empty(),
+            "expected to find {needle:?} via text extraction"
+        );
+    }
+}
+
+fn count_dark_pixels(doc: &Document, x: u32, y: u32, w: u32, h: u32) -> usize {
+    let page = doc.render(0, 72.0).expect("render");
+    let mut dark = 0;
+    for py in y..(y + h).min(page.height) {
+        for px in x..(x + w).min(page.width) {
+            let i = (py as usize * page.width as usize + px as usize) * 4;
+            if page.rgba[i] < 100 && page.rgba[i + 1] < 100 && page.rgba[i + 2] < 100 {
+                dark += 1;
+            }
+        }
+    }
+    dark
+}
+
+#[test]
+fn unicode_text_stamp_with_embedded_font() {
+    let Some(font) = dejavu_font() else { return };
+    let doc = Document::open(two_line_pdf(), None).expect("open");
+    let stamp = TextStamp {
+        text: UNICODE_SAMPLE.to_string(),
+        x: 20.0,
+        y: 100.0,
+        size: 20.0,
+        ..Default::default()
+    };
+    let bytes = doc
+        .stamp_text_with_font(0, &stamp, Some(&font), SaveOptions::default())
+        .expect("stamp with font");
+    // Subsetting keeps the file far smaller than the ~750 KB font.
+    assert!(bytes.len() < font.len() / 2, "font should be subsetted");
+    let reopened = Document::open(bytes.clone(), None).expect("reopen");
+    assert_unicode_searchable(&reopened);
+    // The glyphs actually paint (stamp box at upright y 100..125).
+    assert!(count_dark_pixels(&reopened, 20, 100, 260, 30) > 100);
+
+    // Compressed save keeps the font intact.
+    let compressed = doc
+        .stamp_text_with_font(0, &stamp, Some(&font), SaveOptions { compress: true })
+        .expect("stamp compressed");
+    assert_unicode_searchable(&Document::open(compressed, None).expect("reopen compressed"));
+
+    // Characters missing from the font fall back to .notdef without failing.
+    let missing = TextStamp {
+        text: "日本語 ok".to_string(),
+        x: 20.0,
+        y: 100.0,
+        ..Default::default()
+    };
+    let bytes = doc
+        .stamp_text_with_font(0, &missing, Some(&font), SaveOptions::default())
+        .expect("stamp missing glyphs");
+    let reopened = Document::open(bytes, None).expect("reopen");
+    assert!(!reopened.search("ok", true).expect("search").is_empty());
+
+    // Without a font the Helvetica path is unchanged.
+    let plain = doc
+        .stamp_text_with_font(0, &stamp, None, SaveOptions::default())
+        .expect("plain");
+    assert_eq!(
+        plain,
+        doc.stamp_text(0, &stamp, SaveOptions::default())
+            .expect("plain 2")
+    );
+}
+
+#[test]
+fn invalid_font_bytes_return_typed_error() {
+    let doc = Document::open(two_line_pdf(), None).expect("open");
+    let stamp = TextStamp {
+        text: "hi".to_string(),
+        ..Default::default()
+    };
+    for bad in [&b""[..], &b"not a font at all"[..]] {
+        let err = doc
+            .stamp_text_with_font(0, &stamp, Some(bad), SaveOptions::default())
+            .expect_err("invalid font must fail");
+        assert_eq!(err.code(), "invalid-font");
+    }
+    let err = doc
+        .add_annotations_with_font(0, &[], Some(b"garbage"), SaveOptions::default())
+        .expect_err("invalid font must fail");
+    assert_eq!(err.code(), "invalid-font");
+}
+
+#[test]
+fn unicode_freetext_annotation_with_embedded_font() {
+    let Some(font) = dejavu_font() else { return };
+    let doc = Document::open(two_line_pdf(), None).expect("open");
+    let annots = [NewAnnotation::FreeText {
+        rect: [20.0, 100.0, 300.0, 30.0],
+        text: UNICODE_SAMPLE.to_string(),
+        font_size: 16.0,
+        color: [0.0, 0.0, 0.0],
+    }];
+    let bytes = doc
+        .add_annotations_with_font(0, &annots, Some(&font), SaveOptions::default())
+        .expect("freetext with font");
+    let reopened = Document::open(bytes, None).expect("reopen");
+    let infos = reopened.annotations(0).expect("annotations");
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].kind, "FreeText");
+    assert_eq!(infos[0].contents, UNICODE_SAMPLE);
+    // The appearance stream draws glyphs inside the annotation rect.
+    assert!(count_dark_pixels(&reopened, 20, 100, 300, 30) > 60);
+}
+
+#[test]
+fn unicode_form_fill_with_embedded_font() {
+    let Some(font) = dejavu_font() else { return };
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> /Annots [4 0 R] >>"
+            .to_vec(),
+        b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [20 220 380 250] /P 3 0 R >>"
+            .to_vec(),
+    ];
+    let doc = Document::open(build_pdf_from_objects(&objects, 1), None).expect("open form pdf");
+    let values = [("name".to_string(), UNICODE_SAMPLE.to_string())];
+
+    // Interactive: value round-trips and the appearance paints glyphs in the field rect.
+    let filled = doc
+        .fill_form_with_font(&values, false, Some(&font), SaveOptions::default())
+        .expect("fill with font");
+    let filled = Document::open(filled, None).expect("reopen filled");
+    assert_eq!(filled.form_fields()[0].value, UNICODE_SAMPLE);
+    // Field rect [20 220 380 250] -> upright top-left [20, 50, 360, 30].
+    assert!(count_dark_pixels(&filled, 20, 50, 360, 30) > 60);
+
+    // Flattened: text is baked into page content and extractable.
+    let flat = doc
+        .fill_form_with_font(&values, true, Some(&font), SaveOptions { compress: true })
+        .expect("flatten with font");
+    let flat = Document::open(flat, None).expect("reopen flattened");
+    assert!(flat.form_fields().is_empty());
+    assert_unicode_searchable(&flat);
+    assert!(count_dark_pixels(&flat, 20, 50, 360, 30) > 60);
+
+    // A very long value shrinks to fit instead of overflowing the field.
+    let long = [("name".to_string(), "Привет ".repeat(40))];
+    let bytes = doc
+        .fill_form_with_font(&long, true, Some(&font), SaveOptions::default())
+        .expect("long value");
+    let long_doc = Document::open(bytes, None).expect("reopen long");
+    assert!(!long_doc.search("Привет", true).expect("search").is_empty());
+}

@@ -3,6 +3,7 @@ import type {
   AnnotationInfo,
   AttachmentInfo,
   EncryptOptions,
+  FillFormOptions,
   FormField,
   ImageStamp,
   MergeInput,
@@ -41,7 +42,7 @@ export interface WorkerDocumentHandle {
   insertBlankPage(at: number, width: number, height: number, options?: SaveOptions): Promise<Uint8Array>;
   setMetadata(meta: Partial<Metadata>, options?: SaveOptions): Promise<Uint8Array>;
   setOutline(items: OutlineItem[], options?: SaveOptions): Promise<Uint8Array>;
-  fillForm(values: Record<string, string>, options?: SaveOptions & { flatten?: boolean }): Promise<Uint8Array>;
+  fillForm(values: Record<string, string>, options?: FillFormOptions): Promise<Uint8Array>;
   addAnnotation(page: number, annot: NewAnnotation, options?: SaveOptions): Promise<Uint8Array>;
   deleteAnnotation(page: number, annotIndex: number, options?: SaveOptions): Promise<Uint8Array>;
   stampText(page: number, stamp: TextStamp, options?: SaveOptions): Promise<Uint8Array>;

@@ -1,6 +1,20 @@
 import { QuireEngineError } from "./index.js";
 
 /**
+ * Copy a font into an exact-length standalone `Uint8Array` so `postMessage` structured-clones only the
+ * font bytes (never a larger backing buffer). Deliberately copied rather than transferred: callers
+ * typically reuse one font across many calls.
+ */
+function cloneFont(font) {
+  if (font === undefined || font === null) return font;
+  if (font instanceof ArrayBuffer) return new Uint8Array(font.slice(0));
+  if (ArrayBuffer.isView(font)) {
+    return new Uint8Array(font.buffer.slice(font.byteOffset, font.byteOffset + font.byteLength));
+  }
+  return font; // let the engine report invalid-argument
+}
+
+/**
  * Off-main-thread Web Worker client for `quire-engine`.
  */
 export class EngineWorkerClient {
@@ -51,13 +65,25 @@ export class EngineWorkerClient {
         this.#call("insertBlankPage", docId, { at, width, height, options: opts }),
       setMetadata: (meta, opts) => this.#call("setMetadata", docId, { meta, options: opts }),
       setOutline: (items, opts) => this.#call("setOutline", docId, { items, options: opts }),
-      fillForm: (values, opts) => this.#call("fillForm", docId, { values, options: opts }),
+      fillForm: (values, opts) =>
+        this.#call("fillForm", docId, {
+          values,
+          options: opts && "font" in opts ? { ...opts, font: cloneFont(opts.font) } : opts,
+        }),
       addAnnotation: (page, annot, opts) =>
-        this.#call("addAnnotation", docId, { page, annot, options: opts }),
+        this.#call("addAnnotation", docId, {
+          page,
+          annot: annot && "font" in annot ? { ...annot, font: cloneFont(annot.font) } : annot,
+          options: opts,
+        }),
       deleteAnnotation: (page, annotIndex, opts) =>
         this.#call("deleteAnnotation", docId, { page, annotIndex, options: opts }),
       stampText: (page, stamp, opts) =>
-        this.#call("stampText", docId, { page, stamp, options: opts }),
+        this.#call("stampText", docId, {
+          page,
+          stamp: stamp && "font" in stamp ? { ...stamp, font: cloneFont(stamp.font) } : stamp,
+          options: opts,
+        }),
       stampImage: (page, stamp, opts) =>
         this.#call("stampImage", docId, { page, stamp, options: opts }),
       redact: (redactions, opts) =>

@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
@@ -59,6 +60,9 @@ globalThis.Worker = ShimWorker;
 
 const { EngineWorkerClient } = await import("../pkg/worker-client.js");
 const { QuireEngineError } = await import("../pkg/index.js");
+
+const DEJAVU = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+const UNICODE_SAMPLE = "Héllo Привет Ωμέγα";
 
 describe("EngineWorkerClient + worker.js RPC E2E", () => {
   it("runs createBlank, stampText, search, render, labels, attachments, encrypt, and redact via Worker RPC", async () => {
@@ -126,6 +130,42 @@ describe("EngineWorkerClient + worker.js RPC E2E", () => {
         dec.free(),
         redacted.free(),
       ]);
+    } finally {
+      client.terminate();
+    }
+  });
+
+  it("embeds a Unicode TrueType font through Worker RPC (stamp, FreeText, invalid font)", {
+    skip: !existsSync(DEJAVU) && `${DEJAVU} not found`,
+  }, async () => {
+    const font = new Uint8Array(await readFile(DEJAVU));
+    const client = new EngineWorkerClient();
+    try {
+      const doc = await client.open(await client.createBlank(400, 300));
+      const stampedBytes = await doc.stampText(0, { text: UNICODE_SAMPLE, x: 20, y: 60, size: 20, font });
+      const freetextBytes = await doc.addAnnotation(0, {
+        kind: "freetext",
+        rect: [20, 120, 300, 30],
+        text: UNICODE_SAMPLE,
+        font: font.buffer.slice(0),
+      });
+      // The font is copied (not transferred): the caller's buffer stays usable.
+      assert.equal(font.byteLength > 0, true);
+      await assert.rejects(
+        () => doc.stampText(0, { text: "x", x: 0, y: 0, font: new Uint8Array([1, 2, 3]) }),
+        (err) => err instanceof QuireEngineError && err.code === "invalid-font",
+      );
+      await doc.free();
+
+      const stamped = await client.open(stampedBytes);
+      for (const needle of [UNICODE_SAMPLE, "Привет", "Ωμέγα"]) {
+        assert.ok((await stamped.search(needle, { caseSensitive: true })).length > 0, needle);
+      }
+      const rendered = await stamped.render(0, 72);
+      assert.equal(rendered.width, 400);
+      const freetext = await client.open(freetextBytes);
+      assert.equal((await freetext.annotations(0))[0].contents, UNICODE_SAMPLE);
+      await Promise.all([stamped.free(), freetext.free()]);
     } finally {
       client.terminate();
     }

@@ -7,6 +7,7 @@ use std::io::Cursor;
 use hayro::hayro_syntax::object::dict::keys::{A, ANNOTS, CONTENTS, RECT, S, SUBTYPE, URI};
 use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, Rect};
 
+use crate::fonts::FontEmbedder;
 use crate::forms::{
     add_page_xobjects, append_content_stream, escape_pdf_literal, pdf_rect_to_upright,
 };
@@ -181,6 +182,7 @@ pub fn add_annotations(
     doc: &Document,
     page_index: usize,
     new_annots: &[NewAnnotation],
+    font: Option<&[u8]>,
     opts: SaveOptions,
 ) -> Result<Vec<u8>, EngineError> {
     let pdf = doc.pdf();
@@ -201,6 +203,9 @@ pub fn add_annotations(
         (b"Subtype".to_vec(), PdfObj::name(b"Type1")),
         (b"BaseFont".to_vec(), PdfObj::name(b"Helvetica")),
     ]));
+    let mut embedded = font
+        .map(|bytes| FontEmbedder::new(&mut builder, bytes))
+        .transpose()?;
 
     for (idx, page) in pages.iter().enumerate() {
         let pid = graft_page(&mut builder, pdf.xref(), page, &mut id_map);
@@ -227,6 +232,7 @@ pub fn add_annotations(
                     f64::from(base_h),
                     rot,
                     helv_id,
+                    embedded.as_mut(),
                 );
                 existing_annots.push(PdfObj::Ref(aid));
             }
@@ -236,6 +242,9 @@ pub fn add_annotations(
             }
         }
         page_ids.push(pid);
+    }
+    if let Some(font) = embedded.filter(FontEmbedder::is_used) {
+        font.finish(&mut builder)?;
     }
 
     let meta = read_metadata(pdf);
@@ -317,6 +326,7 @@ pub fn stamp_text(
     doc: &Document,
     page_index: usize,
     stamp: &TextStamp,
+    font: Option<&[u8]>,
     opts: SaveOptions,
 ) -> Result<Vec<u8>, EngineError> {
     if !stamp.size.is_finite() || stamp.size <= 0.0 {
@@ -352,6 +362,9 @@ pub fn stamp_text(
         (b"Subtype".to_vec(), PdfObj::name(b"Type1")),
         (b"BaseFont".to_vec(), PdfObj::name(b"Helvetica")),
     ]));
+    let mut embedded = font
+        .map(|bytes| FontEmbedder::new(&mut builder, bytes))
+        .transpose()?;
 
     for (idx, page) in pages.iter().enumerate() {
         let pid = graft_page(&mut builder, pdf.xref(), page, &mut id_map);
@@ -369,7 +382,10 @@ pub fn stamp_text(
                 page.rotation(),
             );
             let [r, g, b] = stamp.color;
-            let escaped = escape_pdf_literal(&stamp.text);
+            let (shown, stamp_font_id) = match embedded.as_mut() {
+                Some(e) => (e.encode(&stamp.text), e.font_id()),
+                None => (format!("({})", escape_pdf_literal(&stamp.text)), helv_id),
+            };
 
             let mut ops = format!(
                 "q\n{:.4} {:.4} {:.4} {:.4} {:.2} {:.2} cm\n",
@@ -391,14 +407,17 @@ pub fn stamp_text(
             }
             let _ = write!(
                 ops,
-                "{r:.3} {g:.3} {b:.3} rg\nBT\n/QStampHelv {:.2} Tf\n0 0 Td\n({escaped}) Tj\nET\nQ\n",
+                "{r:.3} {g:.3} {b:.3} rg\nBT\n/QStampHelv {:.2} Tf\n0 0 Td\n{shown} Tj\nET\nQ\n",
                 stamp.size
             );
             let stream_id = builder.add_flate_stream(Vec::new(), ops.as_bytes());
             append_content_stream(&mut builder, pid, stream_id);
-            add_page_font(&mut builder, pid, b"QStampHelv", helv_id);
+            add_page_font(&mut builder, pid, b"QStampHelv", stamp_font_id);
         }
         page_ids.push(pid);
+    }
+    if let Some(font) = embedded.filter(FontEmbedder::is_used) {
+        font.finish(&mut builder)?;
     }
 
     let meta = read_metadata(pdf);
@@ -705,6 +724,7 @@ fn build_annotation_obj(
     base_h: f64,
     rot: hayro::hayro_syntax::page::Rotation,
     helv_id: u32,
+    embedded: Option<&mut FontEmbedder>,
 ) -> u32 {
     match annot {
         NewAnnotation::Highlight {
@@ -908,10 +928,13 @@ fn build_annotation_obj(
             let h = (b[3] - b[1]).abs().max(1.0);
             let fs = font_size.clamp(6.0, 72.0);
             let [r, g, bl] = *color;
-            let escaped = escape_pdf_literal(text);
+            let (shown, text_font_id) = match embedded {
+                Some(e) => (e.encode(text), e.font_id()),
+                None => (format!("({})", escape_pdf_literal(text)), helv_id),
+            };
             let y_pos = (h - f64::from(fs)).max(2.0);
             let ops = format!(
-                "q BT /Helv {fs:.2} Tf {r:.3} {g:.3} {bl:.3} rg 2 {y_pos:.2} Td ({escaped}) Tj ET Q\n"
+                "q BT /Helv {fs:.2} Tf {r:.3} {g:.3} {bl:.3} rg 2 {y_pos:.2} Td {shown} Tj ET Q\n"
             );
             let ap_id = builder.add_flate_stream(
                 vec![
@@ -930,7 +953,7 @@ fn build_annotation_obj(
                         b"Resources".to_vec(),
                         PdfObj::Dict(vec![(
                             b"Font".to_vec(),
-                            PdfObj::Dict(vec![(b"Helv".to_vec(), PdfObj::Ref(helv_id))]),
+                            PdfObj::Dict(vec![(b"Helv".to_vec(), PdfObj::Ref(text_font_id))]),
                         )]),
                     ),
                 ],

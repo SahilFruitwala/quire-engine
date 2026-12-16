@@ -1,6 +1,37 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
 import { QuireEngineError, createBlank, merge, open } from "../pkg/node.js";
+
+const DEJAVU = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+const UNICODE_SAMPLE = "Héllo Привет Ωμέγα";
+
+/** Minimal single-page PDF with one text field `name` (classic xref built by hand). */
+function textFieldPdf() {
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> /Annots [4 0 R] >>",
+    "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [20 220 380 250] /P 3 0 R >>",
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = objects.map((body, i) => {
+    const off = pdf.length;
+    pdf += `${i + 1} 0 obj\n${body}\nendobj\n`;
+    return off;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const off of offsets) pdf += `${String(off).padStart(10, "0")} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return new TextEncoder().encode(pdf);
+}
+
+function assertUnicodeFound(doc) {
+  for (const needle of [UNICODE_SAMPLE, "Héllo", "Привет", "Ωμέγα"]) {
+    assert.ok(doc.search(needle, { caseSensitive: true }).length > 0, `missing ${needle}`);
+  }
+}
 
 describe("quire-engine WASM E2E", () => {
   it("creates blank PDF, stamps text/watermark, searches, rotates, crops, and merges", () => {
@@ -261,6 +292,75 @@ describe("quire-engine WASM E2E", () => {
       } finally {
         opened.free();
       }
+    }
+  });
+
+  it("embeds a TrueType font for Unicode stamps, FreeText annotations, and form fields", {
+    skip: !existsSync(DEJAVU) && `${DEJAVU} not found`,
+  }, () => {
+    const font = new Uint8Array(readFileSync(DEJAVU));
+    const blank = createBlank(400, 300);
+
+    const doc = open(blank);
+    let stamped;
+    let freetext;
+    try {
+      stamped = doc.stampText(0, { text: UNICODE_SAMPLE, x: 20, y: 60, size: 20, font });
+      freetext = doc.addAnnotation(0, {
+        kind: "freetext",
+        rect: [20, 120, 300, 30],
+        text: UNICODE_SAMPLE,
+        fontSize: 16,
+        color: [0, 0, 0],
+        font,
+      });
+      // ArrayBuffer fonts are accepted too; garbage is a typed error.
+      doc.stampText(0, { text: "ok", x: 0, y: 0, font: font.buffer.slice(0) });
+      assert.throws(
+        () => doc.stampText(0, { text: "x", x: 0, y: 0, font: new Uint8Array([1, 2, 3]) }),
+        (err) => err instanceof QuireEngineError && err.code === "invalid-font",
+      );
+    } finally {
+      doc.free();
+    }
+
+    const s = open(stamped);
+    try {
+      assertUnicodeFound(s);
+      assert.equal(s.render(0, 72).width, 400);
+    } finally {
+      s.free();
+    }
+    const f = open(freetext);
+    try {
+      const [annot] = f.annotations(0);
+      assert.equal(annot.kind, "FreeText");
+      assert.equal(annot.contents, UNICODE_SAMPLE);
+      assert.equal(f.render(0, 72).height, 300);
+    } finally {
+      f.free();
+    }
+
+    const form = open(textFieldPdf());
+    let flat;
+    let filled;
+    try {
+      filled = form.fillForm({ name: UNICODE_SAMPLE }, { font });
+      flat = form.fillForm({ name: UNICODE_SAMPLE }, { font, flatten: true, compress: true });
+    } finally {
+      form.free();
+    }
+    const fd = open(filled);
+    try {
+      assert.equal(fd.formFields()[0].value, UNICODE_SAMPLE);
+    } finally {
+      fd.free();
+    }
+    const fl = open(flat);
+    try {
+      assertUnicodeFound(fl);
+    } finally {
+      fl.free();
     }
   });
 });

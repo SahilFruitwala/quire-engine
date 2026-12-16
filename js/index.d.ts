@@ -4,6 +4,7 @@ export type EngineErrorCode =
   | "invalid-pdf"
   | "page-out-of-range"
   | "invalid-argument"
+  | "invalid-font"
   | "freed"
   | "not-initialized"
   | "internal";
@@ -20,6 +21,13 @@ export interface OpenOptions {
 
 export interface SaveOptions {
   compress?: boolean;
+}
+
+export interface FillFormOptions extends SaveOptions {
+  /** Bake field appearances into page content and remove the interactive form. */
+  flatten?: boolean;
+  /** Embed this TrueType font for regenerated text-field appearances (full-Unicode values). */
+  font?: FontData;
 }
 
 export interface PageSize {
@@ -82,8 +90,16 @@ export type NewAnnotation =
   | { kind: "highlight" | "underline" | "strikeout"; rect: [number, number, number, number]; color?: [number, number, number]; contents?: string }
   | { kind: "note"; x: number; y: number; contents: string; color?: [number, number, number] }
   | { kind: "square" | "rect"; rect: [number, number, number, number]; color?: [number, number, number]; borderWidth?: number }
-  | { kind: "freetext"; rect: [number, number, number, number]; text: string; fontSize?: number; color?: [number, number, number] }
+  | { kind: "freetext"; rect: [number, number, number, number]; text: string; fontSize?: number; color?: [number, number, number]; font?: FontData }
   | { kind: "ink"; strokes: Array<Array<[number, number]>>; color?: [number, number, number]; width?: number };
+
+/**
+ * TrueType font bytes (`glyf` outlines; `.ttf` or the first face of a `.ttc`) embedded as a subset so
+ * text may contain any character the font covers. Characters missing from the font render as `.notdef`.
+ * No text shaping is performed (no ligatures, RTL reordering, or kerning). OpenType/CFF fonts are rejected
+ * with an `"invalid-font"` error.
+ */
+export type FontData = Uint8Array | ArrayBuffer;
 
 export interface TextStamp {
   text: string;
@@ -95,6 +111,8 @@ export interface TextStamp {
   opacity?: number;
   /** Counter-clockwise rotation angle in degrees (defaults to `0`). */
   rotation?: number;
+  /** Embed this TrueType font instead of Helvetica for full-Unicode text. */
+  font?: FontData;
 }
 
 export interface ImageStamp {
@@ -183,7 +201,7 @@ export declare class EngineDocument {
   insertBlankPage(at: number, width: number, height: number, options?: SaveOptions): Uint8Array;
   setMetadata(meta: Partial<Metadata>, options?: SaveOptions): Uint8Array;
   setOutline(items: OutlineItem[], options?: SaveOptions): Uint8Array;
-  fillForm(values: Record<string, string>, options?: SaveOptions & { flatten?: boolean }): Uint8Array;
+  fillForm(values: Record<string, string>, options?: FillFormOptions): Uint8Array;
   addAnnotation(page: number, annot: NewAnnotation, options?: SaveOptions): Uint8Array;
   deleteAnnotation(page: number, annotIndex: number, options?: SaveOptions): Uint8Array;
   stampText(page: number, stamp: TextStamp, options?: SaveOptions): Uint8Array;

@@ -55,6 +55,11 @@ function toBytes(data) {
   throw new QuireEngineError("invalid-argument", "expected a Uint8Array or ArrayBuffer");
 }
 
+/** Normalise an optional font (`Uint8Array | ArrayBuffer`) to `Uint8Array | undefined`. */
+function optionalBytes(data) {
+  return data === undefined || data === null ? undefined : toBytes(data);
+}
+
 export class EngineDocument {
   #handle;
 
@@ -274,6 +279,7 @@ export class EngineDocument {
         vals,
         Boolean(options?.flatten),
         Boolean(options?.compress),
+        optionalBytes(options?.font),
       );
     } catch (err) {
       throw wrapWasmError(err);
@@ -326,6 +332,7 @@ export class EngineDocument {
         annot.text ?? annot.contents ?? undefined,
         annot.fontSize ?? annot.borderWidth ?? 12,
         compress,
+        optionalBytes(annot.font),
       );
     } catch (err) {
       throw wrapWasmError(err);
@@ -357,6 +364,7 @@ export class EngineDocument {
         stamp.opacity ?? 1,
         stamp.rotation ?? 0,
         Boolean(options?.compress),
+        optionalBytes(stamp.font),
       );
     } catch (err) {
       throw wrapWasmError(err);
