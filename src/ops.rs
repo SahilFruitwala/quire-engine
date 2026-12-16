@@ -301,10 +301,11 @@ pub fn search_document(
         return Ok(Vec::new());
     }
 
-    let pages = doc.pdf().pages();
     let mut matches = Vec::new();
-    for (page, page_obj) in pages.iter().enumerate() {
-        let positioned = crate::text::extract_page_text_with_boxes(page_obj);
+    // Goes through the document's text cache: shared fonts are parsed once, not once per page,
+    // and what `text()` already parsed is reused.
+    for page in 0..doc.page_count() {
+        let positioned = doc.positioned_text(page)?;
         for entry in positioned {
             let item = entry.item;
             let char_boxes = entry.char_boxes;

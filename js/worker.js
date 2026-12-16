@@ -48,6 +48,17 @@ self.addEventListener("message", async (event) => {
         self.postMessage({ id, ok: true, result: rendered }, [rendered.data.buffer]);
         break;
       }
+      case "renderInto": {
+        // `payload.buffer` was transferred in; render into it and transfer it straight back.
+        const { buffer, byteOffset, byteLength, page, dpi } = payload;
+        const view = new Uint8Array(buffer, byteOffset, byteLength);
+        const { width, height, data } = requireDoc(docId).renderInto(page, dpi, view);
+        self.postMessage(
+          { id, ok: true, result: { width, height, buffer, byteOffset, length: data.length } },
+          [buffer],
+        );
+        break;
+      }
       case "text": {
         self.postMessage({ id, ok: true, result: requireDoc(docId).text(payload.page) });
         break;
@@ -180,6 +191,11 @@ self.addEventListener("message", async (event) => {
       }
       case "signatures": {
         self.postMessage({ id, ok: true, result: requireDoc(docId).signatures() });
+        break;
+      }
+      case "clearCache": {
+        requireDoc(docId).clearCache();
+        self.postMessage({ id, ok: true, result: null });
         break;
       }
       case "free": {

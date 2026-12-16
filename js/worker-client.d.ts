@@ -16,7 +16,9 @@ import type {
   PageRedaction,
   PageSize,
   RedactOptions,
+  RenderedInto,
   RenderedPage,
+  RenderTarget,
   SaveDocumentOptions,
   SaveOptions,
   SaveToTargetOptions,
@@ -31,6 +33,19 @@ export interface WorkerDocumentHandle {
   readonly pageCount: number;
   pageSize(page: number): Promise<PageSize>;
   render(page: number, dpi?: number): Promise<RenderedPage>;
+  /**
+   * Render into a caller-owned buffer without allocating a pixel array per page. The buffer is
+   * TRANSFERRED to the worker and back: the `out` you pass is detached (length 0) once this is
+   * called, and you must use the returned `data` (a view of the first `width * height * 4` bytes of the
+   * same memory) and pass it, or its `.buffer`, to the next call to keep reusing it. It must hold at
+   * least `width * height * 4` bytes and be backed by an `ArrayBuffer` (not a `SharedArrayBuffer`). If
+   * the render fails, the transferred buffer is discarded.
+   */
+  renderInto<T extends RenderTarget>(
+    page: number,
+    dpi: number | undefined,
+    out: T,
+  ): Promise<RenderedInto<T extends Uint8ClampedArray ? Uint8ClampedArray : Uint8Array>>;
   text(page: number): Promise<TextItem[]>;
   metadata(): Promise<Metadata>;
   outline(): Promise<OutlineItem[]>;
@@ -62,6 +77,7 @@ export interface WorkerDocumentHandle {
   removeAttachment(name: string, options?: SaveOptions): Promise<Uint8Array>;
   encrypt(encryptOptions: EncryptOptions, options?: SaveOptions): Promise<Uint8Array>;
   signatures(): Promise<SignatureInfo[]>;
+  clearCache(): Promise<void>;
   free(): Promise<void>;
 }
 

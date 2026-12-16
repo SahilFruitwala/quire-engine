@@ -24,9 +24,9 @@ use hayro::hayro_interpret::hayro_syntax::page::{Page, Resources};
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{
     BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
-    InterpreterCache, InterpreterSettings, SoftMask, interpret_page,
+    InterpreterSettings, SoftMask, interpret_page,
 };
-use hayro::kurbo::{Affine, BezPath, Point, Rect, Shape};
+use hayro::kurbo::{Affine, BezPath, Point, Rect};
 
 use crate::forms::pdf_rect_to_upright;
 use crate::ops::{
@@ -36,6 +36,7 @@ use crate::redact_image::{ImageEnv, image_hits_rects, redact_image_object};
 use crate::redact_vector::{
     GsTracker, PendingPath, affine_from, is_page_background, is_path_construction, paint_kind,
 };
+use crate::text::{OutlineBoxCache, TextCache};
 use crate::writer::{PdfBuilder, PdfObj};
 use hayro::hayro_syntax::xref::XRef;
 
@@ -94,14 +95,24 @@ pub fn redact_pages(
     let mut builder = PdfBuilder::new();
     let mut id_map = HashMap::new();
     let mut page_ids = Vec::with_capacity(pages.len());
+    // One font/glyph cache for every redacted page, so a shared font is parsed once.
+    let text_cache = TextCache::new();
 
     for (idx, page) in pages.iter().enumerate() {
         let pid = graft_page(&mut builder, pdf.xref(), page, &mut id_map);
         if let Some(rects) = page_rects.get(&idx)
             && !rects.is_empty()
         {
-            let cleaned_stream =
-                rewrite_redacted_content(&mut builder, pid, page, rects, color, ropts, &mut id_map);
+            let cleaned_stream = rewrite_redacted_content(
+                &mut builder,
+                pid,
+                page,
+                rects,
+                color,
+                ropts,
+                &mut id_map,
+                &text_cache,
+            );
             let stream_id = builder.add_flate_stream(Vec::new(), &cleaned_stream);
             if let Some(pobj) = builder.get_mut(pid) {
                 pobj.dict_set(b"Contents", PdfObj::Ref(stream_id));
@@ -190,6 +201,8 @@ struct GlyphHit {
 /// Probe which glyphs in each text-showing run on `page` intersect any redaction rect.
 struct RedactProbe<'r> {
     rects: &'r [Rect],
+    /// Shared across the pages of one redaction pass; memoizes per-glyph outline boxes.
+    cache: &'r OutlineBoxCache,
     /// For each text-showing run in execution order: per-glyph hit & advance info.
     runs: Vec<Vec<GlyphHit>>,
     last_fill_sig: Option<(usize, i64, i64)>,
@@ -243,19 +256,10 @@ impl<'a> Device<'a> for RedactProbe<'_> {
         for (idx, glyph) in glyphs.iter().enumerate() {
             let full = props.transform * glyph.transform();
             let local = match &**glyph {
-                Glyph::Outline(g) => {
-                    let b = g.outline().bounding_box();
-                    if b.width() > 0.0 || b.height() > 0.0 {
-                        Rect::new(
-                            b.x0.min(0.0),
-                            b.y0.min(-200.0),
-                            b.x1.max(250.0),
-                            b.y1.max(850.0),
-                        )
-                    } else {
-                        Rect::new(0.0, -200.0, 280.0, 750.0)
-                    }
-                }
+                Glyph::Outline(g) => self
+                    .cache
+                    .outline_box(g)
+                    .unwrap_or_else(|| Rect::new(0.0, -200.0, 280.0, 750.0)),
                 Glyph::Type3(t3) => {
                     let adv = f64::from(t3.advance_width().unwrap_or(500.0)).max(1.0);
                     Rect::new(0.0, -200.0, adv, 800.0)
@@ -460,6 +464,7 @@ fn collect_image_draws<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_redacted_content<'a>(
     builder: &mut PdfBuilder,
     page_id: u32,
@@ -468,15 +473,22 @@ fn rewrite_redacted_content<'a>(
     color: [f32; 3],
     ropts: RedactOptions,
     id_map: &mut IdMap,
+    text_cache: &TextCache<'a>,
 ) -> Vec<u8> {
     let (width, height) = page.render_dimensions();
     let target = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
     let transform = page.initial_transform(true).to_kurbo();
-    let cache = InterpreterCache::new();
     let settings = InterpreterSettings::default();
-    let mut state = Context::new(transform, target, &cache, page.xref(), settings);
+    let mut state = Context::new(
+        transform,
+        target,
+        text_cache.interpreter(),
+        page.xref(),
+        settings,
+    );
     let mut probe = RedactProbe {
         rects,
+        cache: text_cache.glyphs(),
         runs: Vec::new(),
         last_fill_sig: None,
     };

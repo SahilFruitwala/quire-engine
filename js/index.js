@@ -1,4 +1,4 @@
-import initWasm, { WasmDocument, WasmMerger, createBlankPdf } from "./quire_engine.js";
+import initWasm, { WasmDocument, WasmMerger, createBlankPdf, wasmMemory } from "./quire_engine.js";
 
 let initialized = false;
 let initPromise = null;
@@ -60,6 +60,14 @@ function optionalBytes(data) {
   return data === undefined || data === null ? undefined : toBytes(data);
 }
 
+let memoryObject = null;
+
+/** Current `ArrayBuffer` of the module's linear memory (replaced whenever memory grows). */
+function wasmBuffer() {
+  memoryObject ??= wasmMemory();
+  return memoryObject.buffer;
+}
+
 export class EngineDocument {
   #handle;
 
@@ -104,6 +112,81 @@ export class EngineDocument {
       return { width, height, data };
     } finally {
       rendered.free();
+    }
+  }
+
+  /**
+   * Render 0-based `page` at `dpi` (default 150) without copying the pixels out of WASM memory.
+   *
+   * `data` is a `Uint8ClampedArray` VIEW over the module's linear memory, backed by a buffer the
+   * document reuses. It is only valid until the next call into the engine: the next `renderView` /
+   * `renderInto` on this document overwrites it, and any engine call that grows WASM memory detaches
+   * it (its length becomes 0). Consume it immediately (for example `new ImageData(data, width, height)`
+   * then `putImageData`, or `createImageBitmap`) or copy it with `data.slice()`. Use `render()` for
+   * pixels you want to keep.
+   */
+  renderView(page, dpi = 150) {
+    const info = this.#renderToBuffer(page, dpi, undefined);
+    return {
+      width: info[2],
+      height: info[3],
+      data: new Uint8ClampedArray(wasmBuffer(), info[0], info[1]),
+    };
+  }
+
+  /**
+   * Render 0-based `page` at `dpi` (default 150) into a caller-provided, reusable `out` buffer
+   * (`Uint8Array`, `Uint8ClampedArray`, `ImageData.data`, any other `ArrayBufferView`, or
+   * `ArrayBuffer`), so a viewer allocates no new pixel array per page. `out` must hold at least
+   * `width * height * 4` bytes (see `renderSize`); otherwise an `invalid-argument` error is thrown
+   * before any drawing. Returns `{ width, height, data }` where `data` is a view of the first
+   * `width * height * 4` bytes of `out` (the same kind of typed array as `out`; plain `Uint8Array` for
+   * an `ArrayBuffer`). Unlike `renderView`, the result is yours to keep.
+   */
+  renderInto(page, dpi, out) {
+    let bytes;
+    if (out instanceof ArrayBuffer) bytes = new Uint8Array(out);
+    else if (ArrayBuffer.isView(out)) bytes = new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+    else throw new QuireEngineError("invalid-argument", "out must be a typed array or ArrayBuffer");
+    const info = this.#renderToBuffer(page, dpi ?? 150, bytes.byteLength);
+    const len = info[1];
+    bytes.set(new Uint8Array(wasmBuffer(), info[0], len));
+    const data =
+      out instanceof Uint8ClampedArray
+        ? new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, len)
+        : new Uint8Array(bytes.buffer, bytes.byteOffset, len);
+    return { width: info[2], height: info[3], data };
+  }
+
+  /** Pixel size `{ width, height }` that `render` / `renderView` / `renderInto` produce for `page` at `dpi`. */
+  renderSize(page, dpi = 150) {
+    try {
+      const dims = this.#assertOpen().renderSize(page, dpi);
+      return { width: dims[0], height: dims[1] };
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /** Free the reusable render buffer behind `renderView` / `renderInto` (the next call allocates again). */
+  releaseRenderBuffer() {
+    this.#assertOpen().releaseRenderBuffer();
+  }
+
+  /**
+   * Drop the document's cached fonts, glyph bitmaps and text boxes. They are rebuilt on demand and
+   * never change output; call this after a burst of rendering to give the memory back to the engine.
+   */
+  clearCache() {
+    this.#assertOpen().clearCache();
+  }
+
+  #renderToBuffer(page, dpi, maxBytes) {
+    const handle = this.#assertOpen();
+    try {
+      return handle.renderToBuffer(page, dpi, maxBytes);
+    } catch (err) {
+      throw wrapWasmError(err);
     }
   }
 

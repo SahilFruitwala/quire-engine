@@ -71,6 +71,9 @@ impl WasmTargetResult {
 #[wasm_bindgen]
 pub struct WasmDocument {
     inner: Document,
+    /// Reusable RGBA8 output buffer for `renderToBuffer`. JS reads it in place through WASM memory,
+    /// so the allocation lives here (safe Rust) rather than in a JS-owned array.
+    render_buf: Vec<u8>,
 }
 
 #[wasm_bindgen]
@@ -78,7 +81,10 @@ impl WasmDocument {
     #[wasm_bindgen(constructor)]
     pub fn open(data: &[u8], password: Option<String>) -> Result<WasmDocument, JsValue> {
         let doc = Document::open(data.to_vec(), password.as_deref()).map_err(to_js_err)?;
-        Ok(WasmDocument { inner: doc })
+        Ok(WasmDocument {
+            inner: doc,
+            render_buf: Vec::new(),
+        })
     }
 
     #[wasm_bindgen(getter, js_name = pageCount)]
@@ -103,6 +109,60 @@ impl WasmDocument {
             height,
             rgba,
         })
+    }
+
+    /// Render into this document's reusable buffer, with no copy out of WASM memory.
+    ///
+    /// Returns `[ptr, byteLength, width, height]`: the pixels are `byteLength` bytes of straight
+    /// RGBA8 at byte offset `ptr` of the module's linear memory. They stay valid only until the next
+    /// call that renders into this buffer, `releaseRenderBuffer`, `free`, or anything that grows
+    /// memory (which detaches `memory.buffer`); the JS layer turns this into a typed-array view.
+    /// `maxBytes`, when given, rejects a render that would not fit before any drawing starts.
+    #[wasm_bindgen(js_name = renderToBuffer)]
+    pub fn render_to_buffer(
+        &mut self,
+        page: usize,
+        dpi: f32,
+        max_bytes: Option<usize>,
+    ) -> Result<Box<[u32]>, JsValue> {
+        if let Some(max) = max_bytes {
+            let (w, h) = self.inner.render_size(page, dpi).map_err(to_js_err)?;
+            let needed = w as usize * h as usize * 4;
+            if needed > max {
+                return Err(to_js_err(EngineError::InvalidArgument(format!(
+                    "output buffer holds {max} bytes but a {w}x{h} render needs {needed}"
+                ))));
+            }
+        }
+        let (width, height) = self
+            .inner
+            .render_into(page, dpi, &mut self.render_buf)
+            .map_err(to_js_err)?;
+        Ok(Box::new([
+            self.render_buf.as_ptr() as usize as u32,
+            self.render_buf.len() as u32,
+            width,
+            height,
+        ]))
+    }
+
+    /// Pixel size `[width, height]` that `render` / `renderToBuffer` produce for `page` at `dpi`.
+    #[wasm_bindgen(js_name = renderSize)]
+    pub fn render_size(&self, page: usize, dpi: f32) -> Result<Box<[u32]>, JsValue> {
+        let (w, h) = self.inner.render_size(page, dpi).map_err(to_js_err)?;
+        Ok(Box::new([w, h]))
+    }
+
+    /// Free the reusable render buffer (the next `renderToBuffer` allocates a new one).
+    #[wasm_bindgen(js_name = releaseRenderBuffer)]
+    pub fn release_render_buffer(&mut self) {
+        self.render_buf = Vec::new();
+    }
+
+    /// Drop the document's cached fonts, glyphs and text boxes (see `Document::clear_cache`).
+    #[wasm_bindgen(js_name = clearCache)]
+    pub fn clear_cache(&self) {
+        self.inner.clear_cache();
     }
 
     #[wasm_bindgen(js_name = textJson)]
@@ -676,6 +736,12 @@ impl WasmMerger {
             .collect();
         Document::merge(&refs, SaveOptions { compress }).map_err(to_js_err)
     }
+}
+
+/// The module's linear memory (`WebAssembly.Memory`), for building views over `renderToBuffer` output.
+#[wasm_bindgen(js_name = wasmMemory)]
+pub fn wasm_memory() -> JsValue {
+    wasm_bindgen::memory()
 }
 
 #[wasm_bindgen(js_name = createBlankPdf)]

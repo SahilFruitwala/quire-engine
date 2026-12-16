@@ -46,6 +46,8 @@ try {
 
 ### Browser
 
+The WASM binary uses SIMD (`simd128`), so it needs Chrome 91, Firefox 89 or Safari 16.4 or newer.
+
 Initialize once before opening documents. `init()` accepts a URL, `Response`, `BufferSource` or `WebAssembly.Module`; with no argument it fetches `quire_engine_bg.wasm` next to the module.
 
 ```js
@@ -57,6 +59,39 @@ const doc = open(bytes);
 const page = doc.render(0, 96);
 ctx.putImageData(new ImageData(new Uint8ClampedArray(page.data), page.width, page.height), 0, 0);
 ```
+
+### Rendering without copies
+
+`render()` copies the finished bitmap out of WASM memory into a new JS array (8.4 MB for a Letter page at 150 dpi). For viewers that draw straight to a canvas, two methods avoid that:
+
+```js
+// Zero copy: a view into WASM memory, consumed immediately.
+const { width, height, data } = doc.renderView(0, 150);
+ctx.putImageData(new ImageData(data, width, height), 0, 0);
+
+// Reusable buffer: no allocation per page, and the result is yours to keep.
+const { width: w, height: h } = doc.renderSize(0, 150);
+const image = new ImageData(w, h);
+doc.renderInto(0, 150, image.data);
+ctx.putImageData(image, 0, 0);
+```
+
+`renderView` validity rules:
+
+- `data` is only valid until the next call into the engine. The next `renderView` / `renderInto` on the same document overwrites it, and any call that grows WASM memory detaches it (its `length` becomes 0). Use it or `data.slice()` it immediately, and never hold it across an `await` that may call the engine.
+- The view is created from the current `memory.buffer` on every call, so it is always valid when returned. Do not cache `data.buffer`.
+- Use `render()` or `renderInto()` for pixels you want to keep.
+- Each document keeps one reusable output buffer, sized to its largest render so far. Call `releaseRenderBuffer()` after a one-off large render to give the memory back.
+
+In the Web Worker client, `renderView` does not exist (a view into the worker's memory cannot be sent). `renderInto(page, dpi, out)` there transfers `out`'s `ArrayBuffer` to the worker and back: the `out` you pass is detached, and you keep rendering by passing the returned `data` (or `data.buffer`) to the next call. A `SharedArrayBuffer` is rejected, and a failed render discards the transferred buffer.
+
+### Caching and memory
+
+Each document keeps one render cache and one text cache for its whole lifetime, shared by `render*`, `text` and `search`. A font embedded in every page is inflated and parsed once, and glyph bitmaps and glyph boxes are reused, which makes rendering or extracting a long document page by page substantially faster. The caches are an optimization only: output is byte-identical to a freshly opened document, and a document is never affected by another document's cache.
+
+- The caches are rebuilt from empty after 64 pages (counted separately for rendering and for text extraction), so memory stays bounded on long documents. WASM memory never shrinks, but the freed space is reused.
+- `doc.clearCache()` drops them immediately; `free()` drops them too. Editing methods return new bytes, so edits show up in the document you open from those bytes, never in a stale cache.
+- In Rust, `Document` holds these caches (which contain `Rc`s) next to its `Pdf`, so it is no longer `Send` or `Sync`; open one `Document` per thread. `Document::clear_cache()` is the Rust equivalent. This crate depends on `self_cell` (Apache-2.0 option) for the safe self-referential storage.
 
 ### Web Worker
 
@@ -94,7 +129,12 @@ Types live in `js/index.d.ts` (shipped as `pkg/index.d.ts`). In the worker clien
 | --- | --- |
 | `pageCount` | Number of pages. |
 | `pageSize(page)` | `{ width, height }` in points, upright (accounts for `/CropBox`, `/Rotate`, `/UserUnit`). |
-| `render(page, dpi = 150)` | `{ width, height, data }`, unpremultiplied RGBA8 on a white background. Output is capped at 16384 px per axis. |
+| `render(page, dpi = 150)` | `{ width, height, data }`, RGBA8 on an opaque white background (alpha is always 255, so straight and premultiplied are identical). `data` is a new `Uint8Array` you own. Output is capped at 16384 px per axis. |
+| `renderView(page, dpi = 150)` | `{ width, height, data }` with no copy: `data` is a `Uint8ClampedArray` view into WASM memory over a buffer the document reuses. See "Rendering without copies". |
+| `renderInto(page, dpi, out)` | Renders into your own reusable buffer (`Uint8Array`, `Uint8ClampedArray` such as `ImageData.data`, or `ArrayBuffer`) of at least `width * height * 4` bytes; returns `{ width, height, data }` where `data` views the first `width * height * 4` bytes of `out`. Throws `invalid-argument` before drawing if `out` is too small. |
+| `renderSize(page, dpi = 150)` | `{ width, height }` in pixels that the render methods produce, so you can size `out` first. |
+| `releaseRenderBuffer()` | Frees the buffer `renderView` / `renderInto` keep inside the document (it is also freed by `free()`). |
+| `clearCache()` | Drops the document's cached fonts, glyph bitmaps and text boxes (see "Caching and memory"). Output never changes; the next call rebuilds what it needs. |
 | `text(page)` | `TextItem[]`: `{ str, x, y, w, h }`. |
 | `search(query, { caseSensitive? })` | `SearchMatch[]` across the whole document (`TextItem` plus `page`). |
 | `metadata()` | `{ title, author, subject, keywords, creator, producer }` (each `string \| null`). |
@@ -230,6 +270,8 @@ fn main() -> Result<(), EngineError> {
 
     println!("{} pages, first is {:?}", doc.page_count(), doc.page_size(0)?);
     let page = doc.render(0, 150.0)?; // RenderedPage { width, height, rgba }
+    let mut buf = Vec::new();         // reusable: render_into resizes it and keeps its capacity
+    let (w, h) = doc.render_into(0, 150.0, &mut buf)?;
     let text = doc.text(0)?;
     let hits = doc.search("invoice", false)?;
     println!("{}x{} px, {} text runs, {} hits", page.width, page.height, text.len(), hits.len());

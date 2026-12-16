@@ -90,6 +90,9 @@ describe("EngineWorkerClient + worker.js RPC E2E", () => {
       assert.equal(hits.length, 1);
 
       const rendered = await stamped.render(0, 72);
+      await stamped.clearCache();
+      const again = await stamped.render(0, 72);
+      assert.deepEqual(again.data, rendered.data);
       assert.equal(rendered.width, 400);
       assert.equal(rendered.height, 300);
       assert.equal(rendered.data.length, 400 * 300 * 4);
@@ -193,6 +196,50 @@ describe("EngineWorkerClient + worker.js RPC E2E", () => {
       assert.equal(lossy2.pageCount, 1);
       assert.equal((await lossy2.render(0, 72)).width, 400);
       await Promise.all([doc.free(), lossy2.free()]);
+    } finally {
+      client.terminate();
+    }
+  });
+
+  it("renderInto transfers a caller buffer to the worker and back, reusing it across pages", async () => {
+    const client = new EngineWorkerClient();
+    try {
+      const blank = await client.createBlank(400, 300);
+      const stamped = await (await client.open(blank)).stampText(0, {
+        text: "Worker renderInto",
+        x: 40,
+        y: 80,
+        size: 18,
+        color: [0.1, 0.4, 0.8],
+      });
+      const doc = await client.open(stamped);
+
+      let out = new Uint8Array(833 * 625 * 4 + 16); // room for 150 dpi
+      for (const dpi of [72, 150, 96, 150]) {
+        const expected = await doc.render(0, dpi);
+        const prior = out;
+        const result = await doc.renderInto(0, dpi, out);
+        assert.equal(prior.length, 0, "the transferred input buffer is detached");
+        assert.equal(result.width, expected.width);
+        assert.equal(result.height, expected.height);
+        assert.equal(result.data.length, expected.data.length);
+        assert.ok(Buffer.from(result.data).equals(Buffer.from(expected.data)), `dpi ${dpi}`);
+        out = new Uint8Array(result.data.buffer); // hand the same memory to the next call
+      }
+
+      const clamped = await doc.renderInto(0, 72, new Uint8ClampedArray(400 * 300 * 4));
+      assert.ok(clamped.data instanceof Uint8ClampedArray);
+      assert.equal(clamped.data.length, 400 * 300 * 4);
+
+      await assert.rejects(
+        () => doc.renderInto(0, 150, new Uint8Array(10)),
+        (err) => err instanceof QuireEngineError && err.code === "invalid-argument",
+      );
+      await assert.rejects(
+        () => doc.renderInto(0, 72, new Uint8Array(new SharedArrayBuffer(400 * 300 * 4))),
+        (err) => err instanceof QuireEngineError && err.code === "invalid-argument",
+      );
+      await doc.free();
     } finally {
       client.terminate();
     }

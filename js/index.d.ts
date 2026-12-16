@@ -75,9 +75,31 @@ export interface PageSize {
 export interface RenderedPage {
   width: number;
   height: number;
-  /** Unpremultiplied RGBA8 pixels (`width * height * 4` bytes). */
+  /** RGBA8 pixels (`width * height * 4` bytes) over an opaque white background, so straight and premultiplied are identical. */
   data: Uint8Array;
 }
+
+/**
+ * Result of `renderView`: `data` is a view over WASM linear memory, valid only until the next call
+ * into the engine (the next render on the same document overwrites it; anything that grows WASM
+ * memory detaches it). Consume or `slice()` it immediately.
+ */
+export interface RenderedView {
+  width: number;
+  height: number;
+  /** Straight RGBA8 pixels, `width * height * 4` bytes. Directly usable as `new ImageData(data, width, height)`. */
+  data: Uint8ClampedArray;
+}
+
+/** Result of `renderInto`: `data` views the first `width * height * 4` bytes of the caller's buffer. */
+export interface RenderedInto<T extends Uint8Array | Uint8ClampedArray = Uint8Array> {
+  width: number;
+  height: number;
+  data: T;
+}
+
+/** A buffer `renderInto` can fill. */
+export type RenderTarget = Uint8Array | Uint8ClampedArray | ArrayBuffer | ArrayBufferView;
 
 export interface TextItem {
   str: string;
@@ -232,6 +254,20 @@ export declare class EngineDocument {
   readonly pageCount: number;
   pageSize(page: number): PageSize;
   render(page: number, dpi?: number): RenderedPage;
+  /** Zero-copy render: `data` is a view into WASM memory, valid only until the next engine call. */
+  renderView(page: number, dpi?: number): RenderedView;
+  /** Render into a caller-owned, reusable buffer of at least `width * height * 4` bytes (see `renderSize`). */
+  renderInto<T extends RenderTarget>(
+    page: number,
+    dpi: number | undefined,
+    out: T,
+  ): RenderedInto<T extends Uint8ClampedArray ? Uint8ClampedArray : Uint8Array>;
+  /** Pixel size `render` / `renderView` / `renderInto` produce for `page` at `dpi` (default 150). */
+  renderSize(page: number, dpi?: number): PageSize;
+  /** Free the reusable buffer behind `renderView` / `renderInto`. */
+  releaseRenderBuffer(): void;
+  /** Drop the document's cached fonts, glyphs and text boxes (rebuilt on demand; output is unaffected). */
+  clearCache(): void;
   text(page: number): TextItem[];
   metadata(): Metadata;
   outline(): OutlineItem[];

@@ -489,4 +489,288 @@ describe("quire-engine WASM E2E", () => {
       doc.free();
     }
   });
+
+  describe("zero-copy and reusable-buffer rendering", () => {
+    /** Two pages of different size and content: stamped text on a blank page, and a photo page. */
+    function renderTestDoc() {
+      const stamped = open(createBlank(400, 300)).stampText(0, {
+        text: "Render view parity",
+        x: 40,
+        y: 60,
+        size: 18,
+        color: [0.7, 0.1, 0.1],
+        opacity: 0.6,
+      });
+      const photo = photoPdf(200, 144);
+      return open(merge([stamped, photo]));
+    }
+
+    const CASES = [
+      [0, 36],
+      [0, 72],
+      [0, 150],
+      [1, 72],
+      [1, 96.5],
+      [1, 150],
+    ];
+
+    it("renderView matches render byte for byte and reports the same size", () => {
+      const doc = renderTestDoc();
+      try {
+        assert.equal(doc.pageCount, 2);
+        for (const [page, dpi] of CASES) {
+          const expected = doc.render(page, dpi);
+          const view = doc.renderView(page, dpi);
+          assert.ok(view.data instanceof Uint8ClampedArray);
+          assert.equal(view.width, expected.width);
+          assert.equal(view.height, expected.height);
+          assert.equal(view.data.length, expected.data.length);
+          assert.deepEqual(doc.renderSize(page, dpi), { width: expected.width, height: expected.height });
+          // Compare before any other engine call: the view is only valid until then.
+          assert.ok(Buffer.from(view.data).equals(Buffer.from(expected.data)), `page ${page} @ ${dpi}`);
+          // Opaque white background: every alpha byte is 255.
+          for (let i = 3; i < view.data.length; i += 4) {
+            if (view.data[i] !== 255) assert.fail(`alpha != 255 at pixel ${(i - 3) / 4}`);
+          }
+        }
+      } finally {
+        doc.free();
+      }
+    });
+
+    it("renderView can be called repeatedly, in any order, reusing one buffer", () => {
+      const doc = renderTestDoc();
+      try {
+        const expected = new Map();
+        for (const [page, dpi] of CASES) expected.set(`${page}@${dpi}`, doc.render(page, dpi));
+        const order = [...CASES, ...CASES.slice().reverse(), ...CASES];
+        for (const [page, dpi] of order) {
+          const want = expected.get(`${page}@${dpi}`);
+          const view = doc.renderView(page, dpi);
+          assert.ok(Buffer.from(view.data).equals(Buffer.from(want.data)), `page ${page} @ ${dpi}`);
+        }
+        // A copy taken from a view stays valid after later renders.
+        const kept = doc.renderView(0, 72).data.slice();
+        doc.renderView(1, 150);
+        assert.ok(Buffer.from(kept).equals(Buffer.from(expected.get("0@72").data)));
+        // Releasing the buffer is safe; the next call allocates again.
+        doc.releaseRenderBuffer();
+        const again = doc.renderView(1, 72);
+        assert.ok(Buffer.from(again.data).equals(Buffer.from(expected.get("1@72").data)));
+      } finally {
+        doc.free();
+      }
+    });
+
+    it("renderInto fills a reusable caller buffer identically to render", () => {
+      const doc = renderTestDoc();
+      try {
+        const big = new Uint8Array(doc.renderSize(0, 150).width * doc.renderSize(0, 150).height * 4 + 64);
+        big.fill(0xab);
+        for (const [page, dpi] of CASES) {
+          const expected = doc.render(page, dpi);
+          const out = doc.renderInto(page, dpi, big);
+          assert.ok(out.data instanceof Uint8Array && !(out.data instanceof Uint8ClampedArray));
+          assert.equal(out.data.buffer, big.buffer);
+          assert.equal(out.width, expected.width);
+          assert.equal(out.height, expected.height);
+          assert.equal(out.data.length, expected.data.length);
+          assert.ok(Buffer.from(out.data).equals(Buffer.from(expected.data)), `page ${page} @ ${dpi}`);
+        }
+        // Bytes past the rendered area are left alone.
+        const last = doc.render(1, 150);
+        for (let i = last.data.length; i < big.length; i++) {
+          if (big[i] !== 0xab) assert.fail(`byte ${i} past the render was overwritten`);
+        }
+      } finally {
+        doc.free();
+      }
+    });
+
+    it("renderInto accepts Uint8ClampedArray (ImageData.data), ArrayBuffer and offset views", () => {
+      const doc = renderTestDoc();
+      try {
+        const expected = doc.render(0, 72);
+        const n = expected.data.length;
+
+        const clamped = new Uint8ClampedArray(n);
+        const a = doc.renderInto(0, 72, clamped);
+        assert.ok(a.data instanceof Uint8ClampedArray);
+        assert.ok(Buffer.from(a.data).equals(Buffer.from(expected.data)));
+
+        const ab = new ArrayBuffer(n);
+        const b = doc.renderInto(0, 72, ab);
+        assert.ok(Buffer.from(b.data).equals(Buffer.from(expected.data)));
+
+        const backing = new ArrayBuffer(n + 100);
+        const slice = new Uint8Array(backing, 40, n);
+        const c = doc.renderInto(0, 72, slice);
+        assert.equal(c.data.byteOffset, 40);
+        assert.ok(Buffer.from(c.data).equals(Buffer.from(expected.data)));
+        assert.equal(new Uint8Array(backing, 0, 40).every((v) => v === 0), true);
+        assert.equal(new Uint8Array(backing, 40 + n).every((v) => v === 0), true);
+      } finally {
+        doc.free();
+      }
+    });
+
+    it("renderInto defaults dpi to 150 and rejects bad buffers and bad arguments", () => {
+      const doc = renderTestDoc();
+      try {
+        const { width, height } = doc.renderSize(0);
+        assert.deepEqual({ width, height }, { width: doc.render(0).width, height: doc.render(0).height });
+        const out = new Uint8Array(width * height * 4);
+        assert.equal(doc.renderInto(0, undefined, out).width, width);
+
+        assert.throws(
+          () => doc.renderInto(0, 150, new Uint8Array(width * height * 4 - 1)),
+          (err) => err instanceof QuireEngineError && err.code === "invalid-argument",
+        );
+        assert.throws(
+          () => doc.renderInto(0, 150, [1, 2, 3]),
+          (err) => err instanceof QuireEngineError && err.code === "invalid-argument",
+        );
+        assert.throws(
+          () => doc.renderInto(0, 0, out),
+          (err) => err instanceof QuireEngineError && err.code === "invalid-argument",
+        );
+        assert.throws(
+          () => doc.renderInto(9, 72, out),
+          (err) => err instanceof QuireEngineError && err.code === "page-out-of-range",
+        );
+        assert.throws(
+          () => doc.renderView(9, 72),
+          (err) => err instanceof QuireEngineError && err.code === "page-out-of-range",
+        );
+        assert.throws(
+          () => doc.renderView(0, -1),
+          (err) => err instanceof QuireEngineError && err.code === "invalid-argument",
+        );
+        // A failed call leaves the engine usable.
+        assert.equal(doc.renderView(0, 72).width, 400);
+      } finally {
+        doc.free();
+      }
+      assert.throws(
+        () => doc.renderView(0, 72),
+        (err) => err instanceof QuireEngineError && err.code === "freed",
+      );
+    });
+  });
+
+  describe("document-lifetime caches", () => {
+    const SYSTEM_FONTS = [
+      "/System/Library/Fonts/Supplemental/Arial.ttf",
+      DEJAVU,
+    ];
+    const fontPath = SYSTEM_FONTS.find((p) => existsSync(p));
+    const PAGES = 70; // more than the cache's 64-page reset interval
+
+    /** PAGES pages that each carry the same embedded font (when a system font exists) plus their own text. */
+    function sharedFontDoc() {
+      const font = fontPath ? readFileSync(fontPath) : undefined;
+      const pages = [];
+      for (let i = 0; i < PAGES; i++) {
+        pages.push(
+          open(createBlank(300, 200)).stampText(0, {
+            text: `Page ${i} cache check quick brown fox`,
+            x: 20 + (i % 5),
+            y: 40 + i,
+            size: 14,
+            font,
+          }),
+        );
+      }
+      return merge(pages);
+    }
+
+    function sameBytes(a, b) {
+      return a.length === b.length && Buffer.from(a).equals(Buffer.from(b));
+    }
+
+    it("repeated and shared-font renders are byte-identical to a fresh document", () => {
+      const bytes = sharedFontDoc();
+      const doc = open(bytes);
+      try {
+        assert.equal(doc.pageCount, PAGES);
+        for (const dpi of [72, 150]) {
+          for (let page = 0; page < PAGES; page++) {
+            const fresh = open(bytes);
+            const want = fresh.render(page, dpi);
+            fresh.free();
+            const got = doc.render(page, dpi);
+            assert.equal(got.width, want.width);
+            assert.ok(sameBytes(got.data, want.data), `page ${page} @ ${dpi} dpi`);
+          }
+        }
+        // The same page again, on a fully warm cache, through every render entry point.
+        const first = doc.render(3, 72);
+        assert.ok(sameBytes(doc.render(3, 72).data, first.data));
+        assert.ok(sameBytes(doc.renderView(3, 72).data, first.data));
+        const out = new Uint8Array(first.data.length);
+        assert.ok(sameBytes(doc.renderInto(3, 72, out).data, first.data));
+      } finally {
+        doc.free();
+      }
+    });
+
+    it("text and search repeat identically and match a fresh document", () => {
+      const bytes = sharedFontDoc();
+      const doc = open(bytes);
+      const fresh = open(bytes);
+      try {
+        for (let pass = 0; pass < 2; pass++) {
+          for (let page = 0; page < PAGES; page++) {
+            assert.deepEqual(doc.text(page), fresh.text(page), `page ${page} pass ${pass}`);
+          }
+        }
+        assert.deepEqual(doc.search("cache check"), fresh.search("cache check"));
+        assert.equal(doc.search("cache check").length, PAGES);
+      } finally {
+        doc.free();
+        fresh.free();
+      }
+    });
+
+    it("clearCache leaves output unchanged and is safe to call repeatedly", () => {
+      const bytes = sharedFontDoc();
+      const doc = open(bytes);
+      try {
+        const text = doc.text(5);
+        const pixels = doc.render(5, 72);
+        doc.clearCache();
+        doc.clearCache();
+        assert.deepEqual(doc.text(5), text);
+        assert.ok(sameBytes(doc.render(5, 72).data, pixels.data));
+      } finally {
+        doc.free();
+      }
+      assert.throws(
+        () => doc.clearCache(),
+        (err) => err instanceof QuireEngineError && err.code === "freed",
+      );
+    });
+
+    it("an edit is a new document: no stale cache shows through", () => {
+      const bytes = sharedFontDoc();
+      const doc = open(bytes);
+      try {
+        const before = doc.render(0, 72);
+        const textBefore = doc.text(0);
+        const editedBytes = doc.stampText(0, { text: "AFTER-EDIT", x: 10, y: 150, size: 14 });
+        const edited = open(editedBytes);
+        try {
+          assert.ok(edited.text(0).some((t) => t.str.includes("AFTER-EDIT")));
+          assert.ok(!sameBytes(edited.render(0, 72).data, before.data));
+        } finally {
+          edited.free();
+        }
+        assert.ok(!doc.text(0).some((t) => t.str.includes("AFTER-EDIT")));
+        assert.deepEqual(doc.text(0), textBefore);
+        assert.ok(sameBytes(doc.render(0, 72).data, before.data));
+      } finally {
+        doc.free();
+      }
+    });
+  });
 });

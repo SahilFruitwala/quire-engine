@@ -14,6 +14,32 @@ function cloneFont(font) {
   return font; // let the engine report invalid-argument
 }
 
+/** Transfer-in / transfer-out render into a caller buffer; see `WorkerDocumentHandle.renderInto`. */
+async function renderIntoWorker(call, docId, page, dpi, out) {
+  const clamped = out instanceof Uint8ClampedArray;
+  let buffer;
+  let byteOffset = 0;
+  let byteLength;
+  if (out instanceof ArrayBuffer) {
+    buffer = out;
+    byteLength = out.byteLength;
+  } else if (ArrayBuffer.isView(out) && out.buffer instanceof ArrayBuffer) {
+    ({ buffer, byteOffset, byteLength } = out);
+  } else {
+    throw new QuireEngineError(
+      "invalid-argument",
+      "out must be an ArrayBuffer or a view over one (SharedArrayBuffer cannot be transferred)",
+    );
+  }
+  const result = await call("renderInto", docId, { page, dpi, buffer, byteOffset, byteLength }, [buffer]);
+  const Ctor = clamped ? Uint8ClampedArray : Uint8Array;
+  return {
+    width: result.width,
+    height: result.height,
+    data: new Ctor(result.buffer, result.byteOffset, result.length),
+  };
+}
+
 /**
  * Off-main-thread Web Worker client for `quire-engine`.
  */
@@ -49,6 +75,8 @@ export class EngineWorkerClient {
       pageCount,
       pageSize: (page) => this.#call("pageSize", docId, { page }),
       render: (page, dpi = 150) => this.#call("render", docId, { page, dpi }),
+      renderInto: (page, dpi, out) =>
+        renderIntoWorker((...args) => this.#call(...args), docId, page, dpi ?? 150, out),
       text: (page) => this.#call("text", docId, { page }),
       metadata: () => this.#call("metadata", docId, null),
       outline: () => this.#call("outline", docId, null),
@@ -102,6 +130,7 @@ export class EngineWorkerClient {
       encrypt: (encryptOptions, opts) =>
         this.#call("encrypt", docId, { encryptOptions, options: opts }),
       signatures: () => this.#call("signatures", docId, null),
+      clearCache: () => this.#call("clearCache", docId, null),
       free: () => this.#call("free", docId, null),
     };
   }

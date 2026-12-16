@@ -4,6 +4,7 @@
 
 pub mod annots;
 pub mod attachments;
+mod doc_cache;
 pub mod encrypt;
 pub mod fonts;
 pub mod forms;
@@ -23,13 +24,17 @@ pub mod writer;
 use std::fmt;
 use std::sync::Arc;
 
+use hayro::RenderSettings;
 use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_syntax::DecryptionError;
 use hayro::hayro_syntax::LoadPdfError;
 use hayro::hayro_syntax::Pdf;
+use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::vello_cpu::peniko::ImageAlphaType;
-use hayro::{PixmapSettings, RenderCache, RenderSettings};
+use hayro::vello_cpu::{PixmapMut, RasterizerSettings, RenderContext, Resources, TargetInit};
+
+use crate::doc_cache::PdfCell;
 
 pub use annots::{AnnotationInfo, ImageStamp, NewAnnotation, TextStamp};
 pub use attachments::AttachmentInfo;
@@ -111,8 +116,14 @@ impl fmt::Display for EngineError {
 impl std::error::Error for EngineError {}
 
 /// An opened PDF document backed by `hayro`.
+///
+/// A document owns one render cache and one text cache (parsed fonts, rasterized glyphs, glyph
+/// boxes) that are reused across [`render`](Document::render), [`text`](Document::text) and
+/// [`search`](Document::search) calls, so a font embedded in every page is parsed once. The
+/// caches are rebuilt after a fixed number of pages and by [`Document::clear_cache`]; they never
+/// change output. Because they hold `Rc`s, `Document` is neither `Send` nor `Sync`.
 pub struct Document {
-    pdf: Pdf,
+    cell: PdfCell,
     byte_len: usize,
 }
 
@@ -126,7 +137,10 @@ impl Document {
             None => Pdf::new(shared),
         };
         match res {
-            Ok(pdf) => Ok(Self { pdf, byte_len }),
+            Ok(pdf) => Ok(Self {
+                cell: PdfCell::open(pdf),
+                byte_len,
+            }),
             Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected)) => {
                 Err(EngineError::Password)
             }
@@ -144,7 +158,7 @@ impl Document {
 
     /// Number of pages in the document.
     pub fn page_count(&self) -> usize {
-        self.pdf.pages().len()
+        self.pdf().pages().len()
     }
 
     /// Upright page size in PDF points (72 DPI), accounting for `/CropBox`, `/Rotate`, and `/UserUnit`.
@@ -158,8 +172,22 @@ impl Document {
         })
     }
 
-    /// Render a single 0-based page to an unpremultiplied RGBA8 bitmap at the requested DPI.
+    /// Render a single 0-based page to an RGBA8 bitmap at the requested DPI.
+    ///
+    /// The page is composited over an opaque white background, so every pixel has alpha 255 and the
+    /// premultiplied and straight (unpremultiplied) representations are identical.
     pub fn render(&self, page_index: usize, dpi: f32) -> Result<RenderedPage, EngineError> {
+        let mut rgba = Vec::new();
+        let (width, height) = self.render_into(page_index, dpi, &mut rgba)?;
+        Ok(RenderedPage {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    /// Pixel dimensions `(width, height)` that [`Document::render`] produces for `page_index` at `dpi`.
+    pub fn render_size(&self, page_index: usize, dpi: f32) -> Result<(u32, u32), EngineError> {
         if !dpi.is_finite() || dpi <= 0.0 {
             return Err(EngineError::InvalidArgument(format!(
                 "dpi must be finite and > 0, got {dpi}"
@@ -167,8 +195,7 @@ impl Document {
         }
 
         let page = self.get_page(page_index)?;
-        let user_unit = page_user_unit(page);
-        let scale = (dpi / 72.0) * user_unit;
+        let scale = (dpi / 72.0) * page_user_unit(page);
         let (base_w, base_h) = page.render_dimensions();
         let target_w = (base_w * scale) as u32;
         let target_h = (base_h * scale) as u32;
@@ -183,49 +210,86 @@ impl Document {
                 "rendered dimensions {target_w}x{target_h} exceed limit {MAX_RENDER_DIM}"
             )));
         }
+        Ok((target_w, target_h))
+    }
 
-        let cache = RenderCache::new();
-        let interpreter_settings = InterpreterSettings::default();
-        let render_settings = RenderSettings::default();
-        let pixmap_settings = PixmapSettings {
-            x_scale: scale,
-            y_scale: scale,
-            bg_color: WHITE,
-        };
+    /// Render a page into a caller-owned buffer, reusing its allocation.
+    ///
+    /// `buf` is resized to `width * height * 4` bytes (its capacity is kept, so a viewer that renders
+    /// many similarly sized pages allocates once) and filled with RGBA8 pixels over an opaque white
+    /// background. The previous contents of `buf` are irrelevant: every pixel is overwritten.
+    /// Returns `(width, height)`; on error `buf` is left untouched.
+    pub fn render_into(
+        &self,
+        page_index: usize,
+        dpi: f32,
+        buf: &mut Vec<u8>,
+    ) -> Result<(u32, u32), EngineError> {
+        let (target_w, target_h) = self.render_size(page_index, dpi)?;
+        self.cell.with_dependent(|pdf, caches| {
+            let pages = pdf.pages();
+            let page = pages.get(page_index).ok_or(EngineError::PageOutOfRange {
+                page: page_index,
+                count: pages.len(),
+            })?;
+            let scale = (dpi / 72.0) * page_user_unit(page);
 
-        let pixmap = hayro::render(
-            page,
-            &cache,
-            &interpreter_settings,
-            &render_settings,
-            &pixmap_settings,
-        );
+            let interpreter_settings = InterpreterSettings::default();
+            let render_settings = RenderSettings::default();
 
-        let width = u32::from(pixmap.width());
-        let height = u32::from(pixmap.height());
-        let rgba = pixmap.take_rgba8(ImageAlphaType::Alpha);
+            // Mirrors `hayro::render`, but rasterizes straight into `buf` instead of allocating a
+            // fresh pixmap (which would be zero-filled, then overwritten by the background, then
+            // handed over). The dimensions fit in u16 because of MAX_RENDER_DIM.
+            let (w16, h16) = (target_w as u16, target_h as u16);
+            let mut ctx = RenderContext::new(w16, h16);
+            let transform = Affine::scale_non_uniform(f64::from(scale), f64::from(scale))
+                * page.initial_transform(true).to_kurbo();
+            caches.render.with_page(|cache| {
+                hayro::render_into(
+                    page,
+                    cache,
+                    &interpreter_settings,
+                    &render_settings,
+                    &mut ctx,
+                    transform,
+                );
+            });
+            ctx.flush();
 
-        Ok(RenderedPage {
-            width,
-            height,
-            rgba,
+            let len = target_w as usize * target_h as usize * 4;
+            // `resize` only writes the bytes beyond the old length; the rasterizer overwrites the rest.
+            buf.resize(len, 0);
+            let target = PixmapMut::new(ctx.width(), ctx.height(), buf)
+                .expect("buffer length equals width * height * 4");
+            ctx.render_with(
+                target,
+                &mut Resources::default(),
+                RasterizerSettings {
+                    target_init: TargetInit::Clear(WHITE),
+                    ..Default::default()
+                },
+            );
+            Ok((target_w, target_h))
         })
     }
 
     /// Extract positioned text runs (`{ str, x, y, w, h }`) in upright page points (top-left origin).
     pub fn text(&self, page_index: usize) -> Result<Vec<TextItem>, EngineError> {
-        let page = self.get_page(page_index)?;
-        Ok(text::extract_page_text(page))
+        Ok(self
+            .positioned_text(page_index)?
+            .into_iter()
+            .map(|p| p.item)
+            .collect())
     }
 
     /// Read `/Info` metadata.
     pub fn metadata(&self) -> Metadata {
-        ops::read_metadata(&self.pdf)
+        ops::read_metadata(self.pdf())
     }
 
     /// Read `/Outlines` bookmark tree with resolved 0-based page indices.
     pub fn outline(&self) -> Vec<OutlineItem> {
-        ops::read_outline(&self.pdf)
+        ops::read_outline(self.pdf())
     }
 
     /// Search across all pages for `query`.
@@ -322,7 +386,7 @@ impl Document {
 
     /// Read AcroForm fields.
     pub fn form_fields(&self) -> Vec<FormField> {
-        forms::read_form_fields(&self.pdf)
+        forms::read_form_fields(self.pdf())
     }
 
     /// Fill AcroForm fields (optionally flattening them into page content).
@@ -440,7 +504,7 @@ impl Document {
 
     /// Read `/PageLabels` ranges sorted by starting 0-based page index.
     pub fn page_labels(&self) -> Vec<PageLabelRange> {
-        labels::read_page_labels(&self.pdf)
+        labels::read_page_labels(self.pdf())
     }
 
     /// Format the display page label for a 0-based page index (defaults to `"1"`, `"2"`, ...).
@@ -452,7 +516,7 @@ impl Document {
                 count,
             });
         }
-        let ranges = labels::read_page_labels(&self.pdf);
+        let ranges = labels::read_page_labels(self.pdf());
         Ok(labels::format_page_label(&ranges, page_index))
     }
 
@@ -467,12 +531,12 @@ impl Document {
 
     /// List embedded file attachments from `/Names /EmbeddedFiles`.
     pub fn attachments(&self) -> Vec<AttachmentInfo> {
-        attachments::read_attachments(&self.pdf)
+        attachments::read_attachments(self.pdf())
     }
 
     /// Extract the raw bytes of the named embedded file attachment.
     pub fn attachment_bytes(&self, name: &str) -> Result<Vec<u8>, EngineError> {
-        attachments::read_attachment_bytes(&self.pdf, name)
+        attachments::read_attachment_bytes(self.pdf(), name)
     }
 
     /// Add or replace an embedded file attachment and return new PDF bytes.
@@ -494,18 +558,41 @@ impl Document {
 
     /// Inspect digital signature fields (`/FT /Sig`) in the document.
     pub fn signatures(&self) -> Vec<SignatureInfo> {
-        signatures::read_signatures(&self.pdf, self.byte_len)
+        signatures::read_signatures(self.pdf(), self.byte_len)
     }
 
     pub(crate) fn pdf(&self) -> &Pdf {
-        &self.pdf
+        self.cell.pdf()
+    }
+
+    /// Drop the document's render and text caches (parsed fonts, rasterized glyphs, glyph boxes),
+    /// freeing their memory for reuse. Output is unaffected; the next call rebuilds what it needs.
+    pub fn clear_cache(&self) {
+        self.cell.with_dependent(|_, caches| caches.clear());
+    }
+
+    /// Positioned text of one page with per-character boxes, through the document's text cache.
+    pub(crate) fn positioned_text(
+        &self,
+        page_index: usize,
+    ) -> Result<Vec<text::PositionedTextItem>, EngineError> {
+        self.cell.with_dependent(|pdf, caches| {
+            let pages = pdf.pages();
+            let page = pages.get(page_index).ok_or(EngineError::PageOutOfRange {
+                page: page_index,
+                count: pages.len(),
+            })?;
+            Ok(caches
+                .text
+                .with_page(|cache| text::extract_page_text_with_boxes_cached(page, cache)))
+        })
     }
 
     fn get_page(
         &self,
         page_index: usize,
     ) -> Result<&hayro::hayro_syntax::page::Page<'_>, EngineError> {
-        let pages = self.pdf.pages();
+        let pages = self.pdf().pages();
         pages.get(page_index).ok_or(EngineError::PageOutOfRange {
             page: page_index,
             count: pages.len(),

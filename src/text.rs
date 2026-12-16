@@ -1,8 +1,10 @@
 //! Positioned text extraction via `hayro-interpret`'s `Device` trait.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt::Write;
 
-use hayro::hayro_interpret::font::{Glyph, GlyphRun};
+use hayro::hayro_interpret::font::{Glyph, GlyphIdentifier, GlyphRun, OutlineGlyph};
 use hayro::hayro_interpret::hayro_cmap::BfString;
 use hayro::hayro_interpret::hayro_syntax::page::Page;
 use hayro::hayro_interpret::util::TransformExt;
@@ -23,9 +25,65 @@ pub struct TextItem {
 }
 
 /// A positioned text span along with per-character bounding boxes in upright page points.
-pub(crate) struct PositionedTextItem {
+#[doc(hidden)]
+pub struct PositionedTextItem {
     pub item: TextItem,
     pub char_boxes: Vec<Option<Rect>>,
+}
+
+/// State that is worth keeping across the pages of one extraction pass (search, redaction).
+///
+/// Holds hayro's parsed-font cache, so an embedded font is inflated and parsed once instead of
+/// once per page, and a per-outline bounding-box cache, so each distinct glyph's outline is
+/// walked once instead of once per occurrence. Create one per pass and drop it afterwards.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct TextCache<'a> {
+    interpreter: InterpreterCache<'a>,
+    glyphs: OutlineBoxCache,
+}
+
+impl<'a> TextCache<'a> {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn interpreter(&self) -> &InterpreterCache<'a> {
+        &self.interpreter
+    }
+
+    pub(crate) fn glyphs(&self) -> &OutlineBoxCache {
+        &self.glyphs
+    }
+}
+
+/// Clamped glyph-space box per distinct outline, keyed by hayro's outline identity (the font
+/// program's 128-bit content hash plus the glyph id), so two different fonts cannot share an
+/// entry. `None` marks an empty outline (whitespace).
+#[derive(Default)]
+pub(crate) struct OutlineBoxCache(RefCell<HashMap<GlyphIdentifier, Option<Rect>>>);
+
+impl OutlineBoxCache {
+    /// Glyph-space box of an outline, widened to the fixed ascent/descent/advance floor, or
+    /// `None` if the outline is empty. Computed once per distinct glyph.
+    pub(crate) fn outline_box(&self, glyph: &OutlineGlyph) -> Option<Rect> {
+        let key = glyph.identifier();
+        if let Some(hit) = self.0.borrow().get(&key) {
+            return *hit;
+        }
+        let bbox = glyph.outline().bounding_box();
+        let clamped = (bbox.width() > 0.0 || bbox.height() > 0.0).then(|| {
+            Rect::new(
+                bbox.x0.min(0.0),
+                bbox.y0.min(-200.0),
+                bbox.x1.max(250.0),
+                bbox.y1.max(850.0),
+            )
+        });
+        self.0.borrow_mut().insert(key, clamped);
+        clamped
+    }
 }
 
 /// Extract positioned text items from a single page.
@@ -37,14 +95,24 @@ pub fn extract_page_text<'a>(page: &'a Page<'a>) -> Vec<TextItem> {
 }
 
 /// Extract positioned text items with per-character bounding boxes (scaled by `/UserUnit`).
-pub(crate) fn extract_page_text_with_boxes<'a>(page: &'a Page<'a>) -> Vec<PositionedTextItem> {
+#[doc(hidden)]
+pub fn extract_page_text_with_boxes<'a>(page: &'a Page<'a>) -> Vec<PositionedTextItem> {
+    extract_page_text_with_boxes_cached(page, &TextCache::new())
+}
+
+/// Like [`extract_page_text_with_boxes`], reusing `cache` so fonts and glyph boxes carry over
+/// between pages. Output is identical to the uncached call.
+#[doc(hidden)]
+pub fn extract_page_text_with_boxes_cached<'a>(
+    page: &'a Page<'a>,
+    cache: &TextCache<'a>,
+) -> Vec<PositionedTextItem> {
     let (width, height) = page.render_dimensions();
     let target = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
     let transform = page.initial_transform(true).to_kurbo();
-    let cache = InterpreterCache::new();
     let settings = InterpreterSettings::default();
-    let mut state = Context::new(transform, target, &cache, page.xref(), settings);
-    let mut device = TextDevice::new(target);
+    let mut state = Context::new(transform, target, &cache.interpreter, page.xref(), settings);
+    let mut device = TextDevice::new(target, cache.glyphs());
 
     interpret_page(page, &mut state, &mut device);
     let mut items = device.finish();
@@ -65,18 +133,20 @@ pub(crate) fn extract_page_text_with_boxes<'a>(page: &'a Page<'a>) -> Vec<Positi
     items
 }
 
-struct TextDevice {
+struct TextDevice<'c> {
     page_rect: Rect,
+    cache: &'c OutlineBoxCache,
     items: Vec<PositionedTextItem>,
     current: Option<ActiveSpan>,
     /// Tracks the previous Fill run so FillStroke doesn't duplicate text.
     last_fill_sig: Option<(usize, i64, i64)>,
 }
 
-impl TextDevice {
-    fn new(page_rect: Rect) -> Self {
+impl<'c> TextDevice<'c> {
+    fn new(page_rect: Rect, cache: &'c OutlineBoxCache) -> Self {
         Self {
             page_rect,
+            cache,
             items: Vec::new(),
             current: None,
             last_fill_sig: None,
@@ -100,7 +170,7 @@ struct ActiveSpan {
     em_height: f64,
 }
 
-impl TextDevice {
+impl TextDevice<'_> {
     fn flush_current(&mut self) {
         if let Some(mut span) = self.current.take() {
             while span.text.ends_with(char::is_whitespace) {
@@ -203,7 +273,7 @@ impl TextDevice {
     }
 }
 
-impl<'a> Device<'a> for TextDevice {
+impl<'a> Device<'a> for TextDevice<'_> {
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
     fn push_clip_path(&mut self, _: &ClipPath) {}
     fn push_transparency_group(
@@ -283,7 +353,8 @@ impl<'a> Device<'a> for TextDevice {
             let em_vec = full_transform * Point::new(0.0, 1000.0) - origin;
             let em_height = em_vec.hypot().max(1.0);
 
-            let local_rect = glyph_local_rect(glyph, glyphs.get(idx + 1), props.transform);
+            let local_rect =
+                glyph_local_rect(self.cache, glyph, glyphs.get(idx + 1), props.transform);
             let bbox = transform_rect_bbox(full_transform, local_rect);
             if !rects_intersect(bbox, self.page_rect) {
                 continue;
@@ -313,20 +384,15 @@ fn bf_string_to_str(bf: &BfString, out: &mut String) {
 }
 
 fn glyph_local_rect(
+    cache: &OutlineBoxCache,
     glyph: &hayro::hayro_interpret::font::PositionedGlyph<'_>,
     next_glyph: Option<&hayro::hayro_interpret::font::PositionedGlyph<'_>>,
     props_transform: Affine,
 ) -> Rect {
     match &**glyph {
         Glyph::Outline(outline_glyph) => {
-            let bbox = outline_glyph.outline().bounding_box();
-            if bbox.width() > 0.0 || bbox.height() > 0.0 {
-                Rect::new(
-                    bbox.x0.min(0.0),
-                    bbox.y0.min(-200.0),
-                    bbox.x1.max(250.0),
-                    bbox.y1.max(850.0),
-                )
+            if let Some(rect) = cache.outline_box(outline_glyph) {
+                rect
             } else {
                 // Whitespace or empty outline: estimate advance from next glyph if available.
                 let adv = next_glyph
