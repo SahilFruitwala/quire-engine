@@ -1,0 +1,59 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> /ExtGState << /SM << /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 5 0 R >> >> >> /XObject << /Fm 6 0 R >> >> /Contents 7 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Type /XObject /Subtype /Form /BBox [100 100 500 600] /Matrix [1 0 0 1 0 0] /Group << /S /Transparency /CS /DeviceGray >> /Resources <<  >> /Length 172 >>
+stream
+0.15 g 120 120 150 150 re f
+0.55 g 220 220 200 200 re f
+1 g 300 300 m 450 300 450 450 300 450 c h f
+0.8 g 140 480 m 400 580 l 380 520 l f
+0.3 0.9 0.4 rg 380 120 90 40 re f
+
+endstream
+endobj
+6 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Group << /S /Transparency >> /Length 70 >>
+stream
+0.1 0.7 0.2 rg 60 60 400 400 re f 0.9 0.2 0.6 rg 200 200 300 300 re f
+
+endstream
+endobj
+7 0 obj
+<<  /Length 343 >>
+stream
+0.9 0.9 0.2 rg 0 0 612 792 re f
+0 0.4 0.8 rg 50 50 500 300 re f
+0.8 0 0.3 rg 300 20 m 600 100 500 400 320 380 c f
+BT /F1 48 Tf 1 0 0 1 60 600 Tm 0.1 0.1 0.5 rg (Soft mask test) Tj ET
+0 0.6 0 RG 6 w 30 700 m 580 740 l S
+q /SM gs /Fm Do Q
+q /SM gs 300 0 0 300 150 250 cm BI /W 2 /H 2 /CS /RGB /BPC 8 /F /AHx ID ff0000 00ff00 0000ff ffff00> EI Q
+
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000359 00000 n 
+0000000429 00000 n 
+0000000792 00000 n 
+0000000992 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R >>
+startxref
+1387
+%%EOF
