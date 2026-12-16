@@ -28,6 +28,27 @@ function textFieldPdf() {
   return new TextEncoder().encode(pdf);
 }
 
+/** Minimal one-page PDF whose trailer points at an /Info dictionary with the given body. */
+function pdfWithInfo(infoBody) {
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+    infoBody,
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = objects.map((body, i) => {
+    const off = pdf.length;
+    pdf += `${i + 1} 0 obj\n${body}\nendobj\n`;
+    return off;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const off of offsets) pdf += `${String(off).padStart(10, "0")} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R /Info 4 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return new TextEncoder().encode(pdf);
+}
+
 function assertUnicodeFound(doc) {
   for (const needle of [UNICODE_SAMPLE, "Héllo", "Привет", "Ωμέγα"]) {
     assert.ok(doc.search(needle, { caseSensitive: true }).length > 0, `missing ${needle}`);
@@ -243,6 +264,70 @@ describe("quire-engine WASM E2E", () => {
     const imagesOnly = run({ vectors: false });
     assert.ok(!imagesOnly.raw.includes("11EE22"));
     assert.deepEqual(pixel(imagesOnly.rendered, 120, 190), [0, 0, 255]);
+  });
+
+  it("setMetadata is a partial update: only the given keys change", () => {
+    const info =
+      "<< /Title (Old Title) /Author (Ann) /Subject (Old Subject) /Keywords (k1, k2) " +
+      "/Creator (Maker) /Producer (Prod) /CreationDate (D:20200102030405Z) " +
+      "/ModDate (D:20210203040506Z) /Custom (custom-value) >>";
+    const doc = open(pdfWithInfo(info));
+    try {
+      const text = (bytes) => new TextDecoder("latin1").decode(bytes);
+
+      const out = doc.setMetadata({ title: "New Title" });
+      const meta = open(out);
+      try {
+        assert.deepEqual(meta.metadata(), {
+          title: "New Title",
+          author: "Ann",
+          subject: "Old Subject",
+          keywords: "k1, k2",
+          creator: "Maker",
+          producer: "Prod",
+        });
+      } finally {
+        meta.free();
+      }
+      const raw = text(out);
+      assert.ok(raw.includes("/CreationDate (D:20200102030405Z)"));
+      assert.ok(raw.includes("/ModDate (D:20210203040506Z)"));
+      assert.ok(raw.includes("/Custom (custom-value)"));
+
+      // undefined and null both mean "leave unchanged"; an empty string removes the key.
+      const out2 = doc.setMetadata({ title: "T2", author: undefined, subject: null, keywords: "" });
+      const meta2 = open(out2);
+      try {
+        const m = meta2.metadata();
+        assert.equal(m.title, "T2");
+        assert.equal(m.author, "Ann");
+        assert.equal(m.subject, "Old Subject");
+        assert.equal(m.keywords, null);
+        assert.equal(m.creator, "Maker");
+      } finally {
+        meta2.free();
+      }
+      assert.ok(text(out2).includes("/Custom (custom-value)"));
+
+      // An empty update is a no-op on the metadata, and updates compose.
+      const out3 = doc.setMetadata({});
+      const meta3 = open(out3);
+      try {
+        assert.equal(meta3.metadata().title, "Old Title");
+        const out4 = meta3.setMetadata({ author: "Bob" });
+        const meta4 = open(out4);
+        try {
+          assert.equal(meta4.metadata().title, "Old Title");
+          assert.equal(meta4.metadata().author, "Bob");
+        } finally {
+          meta4.free();
+        }
+      } finally {
+        meta3.free();
+      }
+    } finally {
+      doc.free();
+    }
   });
 
   it("surfaces typed QuireEngineError codes", () => {

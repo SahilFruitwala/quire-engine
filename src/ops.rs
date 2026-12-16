@@ -552,6 +552,9 @@ pub(crate) struct CatalogExtras<'a> {
     pub embedded_files_override: Option<Option<PdfObj>>,
     /// Optional AES-128 encryption configuration.
     pub encrypt: Option<&'a crate::encrypt::EncryptOptions>,
+    /// Treat the `metadata` argument as a partial update of the source `/Info` dictionary
+    /// (see [`build_merged_info_dict`]) instead of as the whole new dictionary.
+    pub merge_info: bool,
 }
 
 /// Finalize a modified single-document PDF while preserving `/Outlines`, `/AcroForm`,
@@ -702,7 +705,11 @@ pub(crate) fn finalize_single_doc_with_extras(
     }
 
     let catalog_id = builder.add(PdfObj::Dict(catalog));
-    let info_id = build_info_dict(builder, metadata);
+    let info_id = if extras.merge_info {
+        build_merged_info_dict(builder, pdf, metadata)
+    } else {
+        build_info_dict(builder, metadata)
+    };
     builder.write_pdf_encrypted(catalog_id, info_id, opts.compress, extras.encrypt)
 }
 
@@ -852,6 +859,7 @@ pub fn encrypt_document(
             page_labels_override: None,
             embedded_files_override: None,
             encrypt: Some(encrypt),
+            merge_info: false,
         },
         opts,
     )
@@ -1080,6 +1088,11 @@ pub fn insert_blank_page(
 }
 
 /// Update `/Info` metadata and return new PDF bytes.
+///
+/// This is a partial update: a `None` field leaves the key exactly as it is in the source,
+/// `Some(non-empty)` sets it, and `Some("")` removes it. Every other `/Info` entry
+/// (`CreationDate`, `ModDate`, custom keys, ...) is carried over unchanged; nothing is
+/// stamped implicitly.
 pub fn set_metadata(
     doc: &Document,
     metadata: &Metadata,
@@ -1095,7 +1108,7 @@ pub fn set_metadata(
         page_ids.push(graft_page(&mut builder, pdf.xref(), page, &mut id_map));
     }
 
-    finalize_single_doc(
+    finalize_single_doc_with_extras(
         &mut builder,
         pdf,
         &page_ids,
@@ -1103,6 +1116,10 @@ pub fn set_metadata(
         metadata,
         None,
         None,
+        CatalogExtras {
+            merge_info: true,
+            ..Default::default()
+        },
         opts,
     )
 }
@@ -1143,6 +1160,97 @@ pub(crate) fn build_info_dict(builder: &mut PdfBuilder, meta: &Metadata) -> Opti
     } else {
         Some(builder.add(PdfObj::Dict(pairs)))
     }
+}
+
+/// Build the new `/Info` dictionary as a partial update of the source one.
+///
+/// Starts from every entry of the source `/Info` (so unmodelled keys such as `CreationDate`,
+/// `ModDate` and custom keys survive), then applies `update`: `Some(non-empty)` sets the key,
+/// `Some("")` removes it, `None` leaves it as it was.
+fn build_merged_info_dict(builder: &mut PdfBuilder, pdf: &Pdf, update: &Metadata) -> Option<u32> {
+    let xref = pdf.xref();
+    let mut info = find_source_info(pdf)
+        .map(|dict| builder.import_dict(xref, &dict, &mut HashMap::new(), false))
+        .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
+
+    let fields: &[(&[u8], &Option<String>)] = &[
+        (b"Title", &update.title),
+        (b"Author", &update.author),
+        (b"Subject", &update.subject),
+        (b"Keywords", &update.keywords),
+        (b"Creator", &update.creator),
+        (b"Producer", &update.producer),
+    ];
+    for &(key, val) in fields {
+        match val {
+            Some(s) if s.is_empty() => info.dict_remove(key),
+            Some(s) => info.dict_set(key, PdfObj::Str(encode_pdf_text(s))),
+            None => {}
+        }
+    }
+    match info.as_dict() {
+        Some(pairs) if !pairs.is_empty() => Some(builder.add(info)),
+        _ => None,
+    }
+}
+
+/// The document's `/Info` dictionary, which hayro does not expose (it only parses a few keys).
+///
+/// The trailer's `/Info N G R` is located by scanning the file for the last such reference whose
+/// target resolves to a dictionary; the last one wins so incremental updates override earlier
+/// trailers. Classic trailers and cross-reference stream dictionaries are both plain text.
+fn find_source_info(pdf: &Pdf) -> Option<Dict<'_>> {
+    let data: &[u8] = pdf.data().as_ref();
+    let xref = pdf.xref();
+    let mut candidates = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = find_bytes(&data[from..], b"/Info") {
+        let start = from + pos + b"/Info".len();
+        from = start;
+        if let Some(id) = parse_indirect_ref(&data[start..]) {
+            candidates.push(id);
+        }
+    }
+    candidates
+        .into_iter()
+        .rev()
+        .find_map(|id| xref.get::<Dict<'_>>(id))
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Parse `<ws> N <ws> G <ws> R` at the start of `bytes`.
+fn parse_indirect_ref(bytes: &[u8]) -> Option<ObjectIdentifier> {
+    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' | 0);
+    let mut i = 0;
+    let number = |i: &mut usize| -> Option<u32> {
+        let ws_start = *i;
+        while bytes.get(*i).copied().is_some_and(is_ws) {
+            *i += 1;
+        }
+        if *i == ws_start {
+            return None;
+        }
+        let digits_start = *i;
+        while bytes.get(*i).is_some_and(u8::is_ascii_digit) {
+            *i += 1;
+        }
+        std::str::from_utf8(&bytes[digits_start..*i])
+            .ok()?
+            .parse()
+            .ok()
+    };
+    let obj = number(&mut i)?;
+    let generation = number(&mut i)?;
+    while bytes.get(i).copied().is_some_and(is_ws) {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'R') {
+        return None;
+    }
+    Some(ObjectIdentifier::new(obj, i32::try_from(generation).ok()?))
 }
 
 pub(crate) fn rotation_to_degrees(rot: Rotation) -> i32 {

@@ -295,6 +295,7 @@ pub fn set_page_labels(
             page_labels_override: Some(labels_obj),
             embedded_files_override: None,
             encrypt: None,
+            merge_info: false,
         },
         opts,
     )

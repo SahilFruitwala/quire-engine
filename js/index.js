@@ -350,7 +350,7 @@ export class EngineDocument {
     }
   }
 
-  /** Update `/Info` metadata and return a new PDF. */
+  /** Partially update `/Info` (omitted/undefined/null = unchanged, "" = remove) and return a new PDF. */
   setMetadata(meta, options) {
     try {
       return this.#assertOpen().setMetadata(

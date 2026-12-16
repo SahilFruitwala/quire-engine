@@ -162,7 +162,7 @@ All return new PDF bytes (`Uint8Array`).
 
 | Method | Notes |
 | --- | --- |
-| `setMetadata(partialMetadata, options?)` | Updates `/Info`. |
+| `setMetadata(partialMetadata, options?)` | Partial update of `/Info`: a key you pass a non-empty string for is set; a key that is omitted, `undefined` or `null` is left exactly as it was; an empty string removes the key. Other `/Info` entries (`CreationDate`, `ModDate`, custom keys) are carried over unchanged, and nothing (not even `ModDate` or `Producer`) is stamped implicitly. In Rust, `set_metadata` takes a `Metadata` with the same meaning for `None` / `Some("")` / `Some(text)`. |
 | `setOutline(items, options?)` | Replaces the bookmark tree with `OutlineItem[]`. |
 | `setPageLabels(ranges, options?)` | `{ page, style?: "D" \| "R" \| "r" \| "A" \| "a" \| "", prefix?, start? }[]`. |
 
@@ -197,6 +197,8 @@ Rectangles are `[x, y, w, h]` in upright page points. Text-showing operations wh
 
 - `images`: blank the covered samples of raster images; undecodable images are dropped.
 - `vectors`: remove painted vector paths and shadings that intersect a rectangle.
+
+Replacement text does not outlive the content it describes. When a glyph (or, with `images`, an image) inside a marked-content sequence (`BDC ... EMC`) is redacted, that sequence's `/ActualText`, `/Alt` and `/E` entries are removed, whether the property list is inline or a named `/Resources /Properties` entry (a scrubbed copy is used, so other sequences sharing the entry keep it). Sequences with nothing redacted are left alone.
 
 ### Attachments
 

@@ -282,6 +282,11 @@ export declare class EngineDocument {
   rotatePages(rotations: Array<{ page: number; degrees: number }>, options?: SaveOptions): Uint8Array;
   cropPage(page: number, rect: [number, number, number, number], options?: SaveOptions): Uint8Array;
   insertBlankPage(at: number, width: number, height: number, options?: SaveOptions): Uint8Array;
+  /**
+   * Partial update of `/Info`. A non-empty string sets that key; an omitted, `undefined` or
+   * `null` key is left as it was; an empty string removes it. Other `/Info` entries (dates,
+   * custom keys) are preserved and nothing is stamped implicitly.
+   */
   setMetadata(meta: Partial<Metadata>, options?: SaveOptions): Uint8Array;
   setOutline(items: OutlineItem[], options?: SaveOptions): Uint8Array;
   fillForm(values: Record<string, string>, options?: FillFormOptions): Uint8Array;

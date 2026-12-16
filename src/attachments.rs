@@ -276,6 +276,7 @@ fn rewrite_with_attachments(
             page_labels_override: None,
             embedded_files_override: Some(ef_tree_obj),
             encrypt: None,
+            merge_info: false,
         },
         opts,
     )

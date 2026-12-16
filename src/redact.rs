@@ -327,6 +327,48 @@ struct RewriteCx<'r> {
     image_draws: BTreeMap<ObjectIdentifier, Vec<Affine>>,
     /// Memoised outcome per hit image: `Some(new object id)` or `None` to drop the draw.
     image_plan: BTreeMap<ObjectIdentifier, Option<u32>>,
+    /// Open marked-content sequences (`BMC`/`BDC` ... `EMC`), outermost first. Shared across
+    /// Form XObjects because a span opened in a page covers what the forms it draws show.
+    marked: Vec<MarkedSeq>,
+    /// Counter for the names of rewritten `/Properties` entries.
+    next_property: u32,
+}
+
+/// Marked-content keys whose values stand in for (or describe) the glyphs and images they
+/// cover. Text extractors and screen readers prefer them to the glyphs themselves, so once
+/// redaction removes content from a sequence they would still reveal what was removed.
+const REPLACEMENT_TEXT_KEYS: [&[u8]; 3] = [b"ActualText", b"Alt", b"E"];
+
+/// Where the properties of an open marked-content sequence come from.
+enum MarkedProps {
+    /// `BMC`, or `BDC` whose properties hold no replacement text. Nothing to scrub.
+    Plain,
+    /// `BDC` with an inline dictionary holding replacement text. Carries the whole `BDC`
+    /// instruction rewritten without those keys.
+    Inline(Vec<u8>),
+    /// `BDC` naming a `/Resources /Properties` entry that holds replacement text.
+    Named(Vec<u8>),
+}
+
+/// One open marked-content sequence.
+struct MarkedSeq {
+    props: MarkedProps,
+    /// The tag operand as written, e.g. `/Span`.
+    tag: Vec<u8>,
+    /// Byte range of its `BDC` instruction in the output buffer of the stream that opened it.
+    start: usize,
+    end: usize,
+    /// Content covered by the sequence was redacted.
+    redacted: bool,
+}
+
+impl RewriteCx<'_> {
+    /// Record that content inside every open marked-content sequence was redacted.
+    fn mark_redacted(&mut self) {
+        for seq in &mut self.marked {
+            seq.redacted = true;
+        }
+    }
 }
 
 /// Pending edits to one `/Resources /XObject` dictionary.
@@ -338,7 +380,16 @@ struct XScope {
     replaced: HashSet<Vec<u8>>,
     /// Names still drawn verbatim.
     kept: HashSet<Vec<u8>>,
+    /// Scrubbed copies of `/Properties` entries, to add to the resources.
+    props: Vec<(Vec<u8>, PdfObj)>,
+    /// Original `/Properties` name -> name of its scrubbed copy.
+    props_copy: HashMap<Vec<u8>, Vec<u8>>,
+    /// `/Properties` names still used verbatim by a sequence that was not scrubbed.
+    props_kept: HashSet<Vec<u8>>,
 }
+
+/// Pending edits to one `/Resources /Properties` dictionary: entries to add and names to delete.
+type PropertyEdits = (Vec<(Vec<u8>, PdfObj)>, Vec<Vec<u8>>);
 
 impl XScope {
     fn set(&mut self, name: Vec<u8>, obj: PdfObj) {
@@ -348,37 +399,61 @@ impl XScope {
 
     /// Entries to add and names to delete. Originals that were only ever drawn through a
     /// rewritten copy are deleted so the unredacted object is not left reachable.
-    fn finish(self) -> XObjectEdits {
+    fn finish(self) -> (XObjectEdits, PropertyEdits) {
         let mut remove: Vec<Vec<u8>> = self.remove.into_iter().collect();
         remove.extend(self.replaced.difference(&self.kept).cloned());
         remove.sort();
         remove.dedup();
-        (self.set, remove)
+        // Likewise the unscrubbed original of a `/Properties` entry is deleted once nothing
+        // draws through it any more, so its replacement text does not stay in the file.
+        let mut prop_remove: Vec<Vec<u8>> = self
+            .props_copy
+            .into_keys()
+            .filter(|name| !self.props_kept.contains(name))
+            .collect();
+        prop_remove.sort();
+        ((self.set, remove), (self.props, prop_remove))
     }
 }
 
 fn apply_xobject_edits(
     builder: &PdfBuilder,
     resources: PdfObj,
-    set: Vec<(Vec<u8>, PdfObj)>,
-    remove: &[Vec<u8>],
+    (set, remove): XObjectEdits,
+    (props, props_remove): PropertyEdits,
 ) -> PdfObj {
     let mut res = match resources {
         PdfObj::Dict(d) => PdfObj::Dict(d),
         _ => PdfObj::Dict(Vec::new()),
     };
-    let mut xobjs = res
-        .dict_get(b"XObject")
-        .and_then(|x| builder.resolve(x))
-        .cloned()
-        .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
-    for name in remove {
-        xobjs.dict_remove(name);
+    if !set.is_empty() || !remove.is_empty() {
+        let mut xobjs = res
+            .dict_get(b"XObject")
+            .and_then(|x| builder.resolve(x))
+            .cloned()
+            .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
+        for name in &remove {
+            xobjs.dict_remove(name);
+        }
+        for (k, v) in set {
+            xobjs.dict_set(&k, v);
+        }
+        res.dict_set(b"XObject", xobjs);
     }
-    for (k, v) in set {
-        xobjs.dict_set(&k, v);
+    if !props.is_empty() || !props_remove.is_empty() {
+        let mut table = res
+            .dict_get(b"Properties")
+            .and_then(|x| builder.resolve(x))
+            .cloned()
+            .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
+        for name in &props_remove {
+            table.dict_remove(name);
+        }
+        for (k, v) in props {
+            table.dict_set(&k, v);
+        }
+        res.dict_set(b"Properties", table);
     }
-    res.dict_set(b"XObject", xobjs);
     res
 }
 
@@ -523,6 +598,8 @@ fn rewrite_redacted_content<'a>(
             id_map: &mut *id_map,
             image_draws,
             image_plan: BTreeMap::new(),
+            marked: Vec::new(),
+            next_property: 0,
         };
         rewrite_ops_stream(
             &mut cx,
@@ -536,15 +613,19 @@ fn rewrite_redacted_content<'a>(
     }
     out.extend_from_slice(b"\nQ\n");
 
-    let (set, remove) = scope.finish();
-    if !set.is_empty() || !remove.is_empty() {
+    let (xobject_edits, prop_edits) = scope.finish();
+    if !xobject_edits.0.is_empty()
+        || !xobject_edits.1.is_empty()
+        || !prop_edits.0.is_empty()
+        || !prop_edits.1.is_empty()
+    {
         let res_obj = builder
             .get(page_id)
             .and_then(|p| p.dict_get(b"Resources"))
             .and_then(|r| builder.resolve(r))
             .cloned()
             .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
-        let res = apply_xobject_edits(builder, res_obj, set, &remove);
+        let res = apply_xobject_edits(builder, res_obj, xobject_edits, prop_edits);
         if let Some(pobj) = builder.get_mut(page_id) {
             pobj.dict_set(b"Resources", res);
         }
@@ -711,6 +792,8 @@ fn rewrite_ops_stream<'a>(
 ) -> bool {
     let mut changed = false;
     let mut path = PendingPath::default();
+    // Sequences below this index were opened by an enclosing stream.
+    let marked_base = cx.marked.len();
     while let Some(instr) = ops.next() {
         let op = instr.operator.as_ref();
 
@@ -772,6 +855,7 @@ fn rewrite_ops_stream<'a>(
         {
             if cx.opts.images && image_hits_rects(gs.ctm(), cx.rects) {
                 changed = true;
+                cx.mark_redacted();
                 let mut env = ImageEnv {
                     builder: &mut *cx.builder,
                     xref: cx.xref,
@@ -804,12 +888,14 @@ fn rewrite_ops_stream<'a>(
                         scope.kept.insert(name_bytes);
                     }
                     ImageAction::Replace(id) => {
+                        cx.mark_redacted();
                         scope.set(name_bytes, PdfObj::Ref(id));
                         write_instruction(&instr, out);
                         changed = true;
                         continue;
                     }
                     ImageAction::Drop => {
+                        cx.mark_redacted();
                         scope.remove.insert(name_bytes);
                         changed = true;
                         continue;
@@ -843,8 +929,12 @@ fn rewrite_ops_stream<'a>(
                     &mut form_out,
                     depth + 1,
                 );
-                let (set, remove) = own_scope.finish();
-                if form_changed || !set.is_empty() || !remove.is_empty() {
+                let (xobject_edits, prop_edits) = own_scope.finish();
+                let resources_edited = !xobject_edits.0.is_empty()
+                    || !xobject_edits.1.is_empty()
+                    || !prop_edits.0.is_empty()
+                    || !prop_edits.1.is_empty();
+                if form_changed || resources_edited {
                     let mut form_dict =
                         match cx.builder.import_dict(cx.xref, xs.dict(), cx.id_map, false) {
                             PdfObj::Dict(d) => d,
@@ -853,14 +943,14 @@ fn rewrite_ops_stream<'a>(
                     form_dict.retain(|(k, _)| {
                         !matches!(k.as_slice(), b"Length" | b"Filter" | b"DecodeParms")
                     });
-                    if !set.is_empty() || !remove.is_empty() {
+                    if resources_edited {
                         let mut form_obj = PdfObj::Dict(form_dict);
                         let res = form_obj
                             .dict_get(b"Resources")
                             .and_then(|r| cx.builder.resolve(r))
                             .cloned()
                             .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
-                        let res = apply_xobject_edits(cx.builder, res, set, &remove);
+                        let res = apply_xobject_edits(cx.builder, res, xobject_edits, prop_edits);
                         form_obj.dict_set(b"Resources", res);
                         form_dict = match form_obj {
                             PdfObj::Dict(d) => d,
@@ -881,6 +971,12 @@ fn rewrite_ops_stream<'a>(
             }
         }
 
+        if matches!(op, b"BMC" | b"BDC" | b"EMC")
+            && handle_marked_content(cx, &instr, op, marked_base, resources, scope, out)
+        {
+            continue;
+        }
+
         let is_text_show = matches!(op, b"Tj" | b"TJ" | b"'" | b"\"");
         if is_text_show && instruction_has_text_bytes(&instr, op) {
             let hits = cx.runs.get(cx.run_idx).map(Vec::as_slice).unwrap_or(&[]);
@@ -888,6 +984,7 @@ fn rewrite_ops_stream<'a>(
             let any_hit = hits.iter().any(|g| g.hit);
             if any_hit {
                 changed = true;
+                cx.mark_redacted();
                 let all_hit = !hits.is_empty() && hits.iter().all(|g| g.hit);
                 if all_hit {
                     if op == b"'" || op == b"\"" {
@@ -916,7 +1013,135 @@ fn rewrite_ops_stream<'a>(
     if !path.is_empty() {
         flush_path(&mut path, gs, out);
     }
+    // Sequences a malformed stream left open end with the stream.
+    cx.marked.truncate(marked_base);
     changed
+}
+
+/// `BMC`, `BDC` and `EMC`: track open marked-content sequences, and when one ends having had
+/// content redacted, rewrite its `BDC` so the replacement text no longer reveals that content.
+/// Returns `true` if `instr` was handled (and written).
+fn handle_marked_content<'a>(
+    cx: &mut RewriteCx<'_>,
+    instr: &Instruction<'_, 'a>,
+    op: &[u8],
+    marked_base: usize,
+    resources: &Resources<'a>,
+    scope: &mut XScope,
+    out: &mut Vec<u8>,
+) -> bool {
+    match op {
+        b"BMC" | b"BDC" => {
+            let start = out.len();
+            write_instruction(instr, out);
+            let mut tag = Vec::new();
+            if let Some(first) = instr.operands().next() {
+                write_syntax_object(first, &mut tag);
+            }
+            let props = if op == b"BDC" {
+                match instr.operands().last() {
+                    Some(Object::Dict(d)) if has_replacement_text(d) => {
+                        let mut scrubbed = tag.clone();
+                        scrubbed.push(b' ');
+                        write_dict_without(d, &REPLACEMENT_TEXT_KEYS, &mut scrubbed);
+                        scrubbed.extend_from_slice(b" BDC\n");
+                        MarkedProps::Inline(scrubbed)
+                    }
+                    Some(Object::Name(n)) => {
+                        let name: &[u8] = n.as_ref();
+                        match resources.properties.get::<Dict<'_>>(name) {
+                            Some(d) if has_replacement_text(&d) => {
+                                MarkedProps::Named(name.to_vec())
+                            }
+                            _ => MarkedProps::Plain,
+                        }
+                    }
+                    _ => MarkedProps::Plain,
+                }
+            } else {
+                MarkedProps::Plain
+            };
+            cx.marked.push(MarkedSeq {
+                props,
+                tag,
+                start,
+                end: out.len(),
+                redacted: false,
+            });
+            true
+        }
+        b"EMC" => {
+            write_instruction(instr, out);
+            if cx.marked.len() > marked_base
+                && let Some(seq) = cx.marked.pop()
+            {
+                scrub_marked_sequence(cx, seq, resources, scope, out);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn has_replacement_text(dict: &Dict<'_>) -> bool {
+    REPLACEMENT_TEXT_KEYS
+        .iter()
+        .any(|key| dict.contains_key(*key))
+}
+
+/// Rewrite the `BDC` of a finished sequence in `out` without its replacement text, if content
+/// inside it was redacted. An inline dictionary is rewritten in place; a named `/Properties`
+/// entry (possibly shared with sequences that were not redacted) is copied under a new name.
+fn scrub_marked_sequence<'a>(
+    cx: &mut RewriteCx<'_>,
+    seq: MarkedSeq,
+    resources: &Resources<'a>,
+    scope: &mut XScope,
+    out: &mut Vec<u8>,
+) {
+    let MarkedSeq {
+        props,
+        tag,
+        start,
+        end,
+        redacted,
+    } = seq;
+    match props {
+        MarkedProps::Plain => {}
+        MarkedProps::Inline(scrubbed) => {
+            if redacted {
+                out.splice(start..end, scrubbed);
+            }
+        }
+        MarkedProps::Named(name) if redacted => {
+            let copy = match scope.props_copy.get(&name) {
+                Some(copy) => copy.clone(),
+                None => {
+                    let mut table = match resources.properties.get::<Dict<'_>>(&name) {
+                        Some(d) => cx.builder.import_dict(cx.xref, &d, cx.id_map, false),
+                        None => PdfObj::Dict(Vec::new()),
+                    };
+                    for key in REPLACEMENT_TEXT_KEYS {
+                        table.dict_remove(key);
+                    }
+                    let copy = format!("QRedP{}", cx.next_property).into_bytes();
+                    cx.next_property += 1;
+                    scope.props.push((copy.clone(), table));
+                    scope.props_copy.insert(name.clone(), copy.clone());
+                    copy
+                }
+            };
+            let mut replacement = Vec::new();
+            replacement.extend_from_slice(&tag);
+            replacement.extend_from_slice(b" /");
+            replacement.extend_from_slice(&copy);
+            replacement.extend_from_slice(b" BDC\n");
+            out.splice(start..end, replacement);
+        }
+        MarkedProps::Named(name) => {
+            scope.props_kept.insert(name);
+        }
+    }
 }
 
 fn instruction_has_text_bytes(instr: &Instruction<'_, '_>, op: &[u8]) -> bool {
@@ -1151,6 +1376,24 @@ fn write_syntax_object(obj: &Object<'_>, out: &mut Vec<u8>) {
         }
         Object::Stream(_) => {}
     }
+}
+
+/// Write `dict` as a direct dictionary, leaving out the entries named in `skip`.
+fn write_dict_without(dict: &Dict<'_>, skip: &[&[u8]], out: &mut Vec<u8>) {
+    out.extend_from_slice(b"<<");
+    for key in dict.keys() {
+        let kb: &[u8] = key.as_ref();
+        if skip.contains(&kb) {
+            continue;
+        }
+        if let Some(val) = dict.get::<Object<'_>>(kb) {
+            out.extend_from_slice(b" ");
+            write_syntax_object(&Object::Name(key.clone()), out);
+            out.push(b' ');
+            write_syntax_object(&val, out);
+        }
+    }
+    out.extend_from_slice(b" >>");
 }
 
 fn transform_bbox(t: Affine, r: Rect) -> Rect {
