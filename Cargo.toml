@@ -1,0 +1,23 @@
+[package]
+name = "quire-engine"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal hayro-backed PDF rendering and text extraction WASM engine for Quire"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hayro = "0.10.0"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.130"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

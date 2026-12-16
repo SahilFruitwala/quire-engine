@@ -1,0 +1,20 @@
+{
+  "name": "quire-engine",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Minimal hayro-backed PDF rendering and text extraction WASM engine for Quire",
+  "license": "MIT OR Apache-2.0",
+  "exports": {
+    ".": {
+      "node": "./pkg/node.js",
+      "types": "./pkg/index.d.ts",
+      "default": "./pkg/index.js"
+    },
+    "./worker": "./pkg/worker.js",
+    "./worker-client": "./pkg/worker-client.js"
+  },
+  "scripts": {
+    "build:wasm": "bash scripts/build-wasm.sh",
+    "test:compare": "node test/compare.mjs"
+  }
+}
