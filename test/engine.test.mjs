@@ -859,3 +859,40 @@ describe("quire-engine WASM E2E", () => {
     });
   });
 });
+
+describe("render size", () => {
+  const dpis = [72, 96, 150, 200, 300];
+  const cases = [
+    [612, 792, [[612, 792], [816, 1056], [1275, 1650], [1700, 2200], [2550, 3300]]],
+    [595.28, 841.89, [[595, 841], [793, 1122], [1240, 1753], [1653, 2338], [2480, 3507]]],
+    [200.5, 333.3, [[200, 333], [267, 444], [417, 694], [556, 925], [835, 1388]]],
+  ];
+
+  it("predicts exact pixel sizes, upright and rotated 90 degrees", () => {
+    for (const [w, h, expected] of cases) {
+      const doc = open(createBlank(w, h));
+      const rotated = open(doc.rotatePages([{ page: 0, degrees: 90 }]));
+      dpis.forEach((dpi, i) => {
+        const [ew, eh] = expected[i];
+        assert.deepEqual(doc.renderSize(0, dpi), { width: ew, height: eh }, `${w}x${h}@${dpi}`);
+        assert.deepEqual(rotated.renderSize(0, dpi), { width: eh, height: ew }, `${w}x${h} rot@${dpi}`);
+      });
+      doc.free();
+      rotated.free();
+    }
+  });
+
+  it("renders Letter at 150 dpi to 1275x1650 through every render path", () => {
+    const doc = open(createBlank(612, 792));
+    const { width, height } = doc.renderSize(0, 150);
+    assert.deepEqual([width, height], [1275, 1650]);
+    const r = doc.render(0, 150);
+    assert.deepEqual([r.width, r.height, r.data.length], [1275, 1650, 1275 * 1650 * 4]);
+    const v = doc.renderView(0, 150);
+    assert.deepEqual([v.width, v.height], [1275, 1650]);
+    const out = new Uint8Array(width * height * 4);
+    const into = doc.renderInto(0, 150, out);
+    assert.deepEqual([into.width, into.height, into.data.length], [1275, 1650, out.length]);
+    doc.free();
+  });
+});
