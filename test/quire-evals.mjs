@@ -43,18 +43,20 @@ const pdfjsOpts = {
 
 function parseCli(argv) {
   let tier = "ab";
+  let offset = 0;
   let limit = Infinity;
   let only = null;
   let dpi = 72;
   let maxPages = 2;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--tier" && argv[i + 1]) tier = argv[++i];
+    else if (argv[i] === "--offset" && argv[i + 1]) offset = Number(argv[++i]);
     else if (argv[i] === "--limit" && argv[i + 1]) limit = Number(argv[++i]);
     else if (argv[i] === "--only" && argv[i + 1]) only = argv[++i];
     else if (argv[i] === "--dpi" && argv[i + 1]) dpi = Number(argv[++i]);
     else if (argv[i] === "--max-pages" && argv[i + 1]) maxPages = Number(argv[++i]);
   }
-  return { tier, limit, only, dpi, maxPages };
+  return { tier, offset, limit, only, dpi, maxPages };
 }
 
 const tmp = mkdtempSync(join(tmpdir(), "quire-engine-eval-"));
@@ -122,7 +124,7 @@ function countOutlineItems(items) {
 }
 
 async function main() {
-  const { tier, limit, only, dpi, maxPages } = parseCli(process.argv.slice(2));
+  const { tier, offset, limit, only, dpi, maxPages } = parseCli(process.argv.slice(2));
   const exclusions = JSON.parse(readFileSync(join(corpusDir, "exclusions.json"), "utf8"));
   const textKnown = JSON.parse(readFileSync(join(corpusDir, "text-known.json"), "utf8"));
   const partnerBytes = readFileSync(join(corpusDir, "generated/classic.pdf"));
@@ -154,7 +156,9 @@ async function main() {
 
   let selected = entries.filter((e) => !exclusions[e.id] && existsSync(e.path));
   if (only) selected = selected.filter((e) => e.id.includes(only));
-  if (Number.isFinite(limit)) selected = selected.slice(0, limit);
+  if (offset > 0 || Number.isFinite(limit)) {
+    selected = selected.slice(offset, Number.isFinite(limit) ? offset + limit : undefined);
+  }
 
   const stats = {
     total: selected.length,
@@ -185,14 +189,19 @@ async function main() {
     const pwCandidates = entry.encrypted ? [undefined, "user", "pässwörd"] : [undefined];
 
     // Load reference with pdf.js first (skip files pdf.js itself cannot open as valid inputs)
+    let pdfjsTask = null;
     let pdfjsDoc = null;
     let usedPassword = undefined;
     for (const pw of pwCandidates) {
+      let task = null;
       try {
-        pdfjsDoc = await pdfjs.getDocument({ data: new Uint8Array(bytes), password: pw, ...pdfjsOpts }).promise;
+        task = pdfjs.getDocument({ data: new Uint8Array(bytes), password: pw, ...pdfjsOpts });
+        pdfjsDoc = await task.promise;
+        pdfjsTask = task;
         usedPassword = pw;
         break;
       } catch {
+        if (task) await task.destroy().catch(() => {});
         pdfjsDoc = null;
       }
     }
@@ -207,7 +216,7 @@ async function main() {
     } catch (err) {
       stats.openFail++;
       stats.failures.push(`${entry.id}: open failed: ${err.message}`);
-      if (typeof pdfjsDoc.destroy === "function") await pdfjsDoc.destroy();
+      if (pdfjsTask) await pdfjsTask.destroy().catch(() => {});
       continue;
     }
 
@@ -344,7 +353,7 @@ async function main() {
       stats.failures.push(`${entry.id}: unexpected error: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       if (engDoc) engDoc.free();
-      if (pdfjsDoc && typeof pdfjsDoc.destroy === "function") await pdfjsDoc.destroy();
+      if (pdfjsTask) await pdfjsTask.destroy().catch(() => {});
     }
   }
 
