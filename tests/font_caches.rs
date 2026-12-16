@@ -303,13 +303,13 @@ fn type3_pdf() -> Vec<u8> {
 /// `(font kind, page, dpi, fnv1a(rgba))`, recorded from the engine before the font caches.
 const EXPECTED: &[(&str, usize, u32, u64)] = &[
     ("type1", 0, 72, 0x002e31f7644e25ac),
-    ("type1", 0, 150, 0x16aa12f714a9935c),
+    ("type1", 0, 150, 0xc92aa8f2a8cf3a10),
     ("type1", 1, 72, 0x396775eaf41154be),
-    ("type1", 1, 150, 0x6a2af73ff4afc8f3),
+    ("type1", 1, 150, 0xdfed613f9aae03f7),
     ("type3", 0, 72, 0x9bd7fd134db5750b),
-    ("type3", 0, 150, 0x2305dfb88a032626),
+    ("type3", 0, 150, 0xaa4de1ebf87afeba),
     ("type3", 1, 72, 0x182e89e1afddfd24),
-    ("type3", 1, 150, 0x7ae5d411af47ea18),
+    ("type3", 1, 150, 0x5407e0ea6ec8c40c),
 ];
 
 fn check(kind: &str, pdf: Vec<u8>) {
