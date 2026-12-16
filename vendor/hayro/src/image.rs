@@ -524,7 +524,7 @@ impl Renderer<'_> {
                                 }
                                 self.ctx.fill_rect(&stencil_rect);
                                 if clip_path.is_some() {
-                                    self.ctx.pop_clip();
+                                    self.pop_clip();
                                 }
 
                                 self.ctx.pop_layer();

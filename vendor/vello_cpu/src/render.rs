@@ -781,6 +781,42 @@ impl RenderContext {
         self.filter = None;
     }
 
+    /// Whether a layer (see [`RenderContext::push_layer`]) is open (quire patch).
+    #[doc(hidden)]
+    pub fn has_layers(&self) -> bool {
+        self.dispatcher.has_layers()
+    }
+
+    /// Whether anything was drawn since the context was reset or its commands were cleared
+    /// (quire patch). `true` if the dispatcher cannot tell.
+    #[doc(hidden)]
+    pub fn has_commands(&self) -> bool {
+        self.dispatcher.has_commands()
+    }
+
+    /// Whether [`RenderContext::clear_commands`] is supported (quire patch).
+    #[doc(hidden)]
+    pub fn can_clear_commands(&self) -> bool {
+        !self.dispatcher.is_multi_threaded()
+    }
+
+    /// Drop everything drawn so far, but keep the current state, transforms and clip stack, so
+    /// that drawing can continue as if the dropped content had been rendered already (quire
+    /// patch). Must not be called while a layer is open. Returns `false`, changing nothing, if the
+    /// dispatcher does not support it.
+    #[doc(hidden)]
+    pub fn clear_commands(&mut self) -> bool {
+        assert!(
+            !self.dispatcher.has_layers(),
+            "cannot clear commands inside a layer"
+        );
+        if !self.dispatcher.clear_commands(self.width, self.height) {
+            return false;
+        }
+        self.encoded_paints.clear();
+        true
+    }
+
     /// Reset the render context and free the memory it grew for earlier contents.
     pub fn reset_and_shrink(&mut self) {
         *self = Self::new_with(self.width, self.height, self.render_settings);

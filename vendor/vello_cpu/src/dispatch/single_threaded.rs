@@ -422,6 +422,17 @@ impl Dispatcher for SingleThreadedDispatcher {
         self.viewport.reset(width, height);
     }
 
+    fn has_commands(&self) -> bool {
+        !self.recorder.nodes.is_empty() || !self.recorder.draws.is_empty()
+    }
+
+    fn clear_commands(&mut self, width: u16, height: u16) -> bool {
+        // The clip stack lives in `viewport`, which is kept.
+        self.recorder.reset(width, height);
+        self.strip_storage.clear();
+        true
+    }
+
     fn flush(&mut self) {
         // No-op for single-threaded dispatcher (no work queue to flush).
     }

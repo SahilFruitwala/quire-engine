@@ -238,6 +238,55 @@ is drawn unscaled at a whole-pixel offset (bit-identical)."
 Upstream PR text: "Write uncovered strip rows and row margins directly as the clear color instead of
 running them through the fine buffer and pack (bit-identical)."
 
+## Why: glyphs composited straight into the target (render at 150 dpi, shared fonts)
+
+After the coverage maps, a text page still spent about two thirds of its time moving glyph pixels:
+copying them into combined bitmaps, compositing those through vello_cpu's tile buffers, and packing
+the tiles into the target. MuPDF and PDFium both composite a cached glyph's coverage straight into
+the destination pixels, and MuPDF keeps glyphs as runs so that empty pixels cost nothing. Output
+stays byte-identical: `tests/direct_glyphs.rs` compares every page with hayro's plain render path,
+and `tests/text_render.rs` and `tests/glyph_memo.rs` hold hashes from before.
+
+### vello_cpu 0.4.0 (`render.rs`, `dispatch/`, `fine/mod.rs`)
+
+1. **`RenderContext::clear_commands`**, `has_commands`, `can_clear_commands`, `has_layers` (new,
+   `#[doc(hidden)]`). `clear_commands` drops everything recorded (commands, strips, encoded
+   paints) but keeps the state, transforms and clip stack, which lives in the viewport, so drawing
+   can go on as if the dropped part had been rendered already. Single-threaded dispatcher only;
+   the multi-threaded one reports that it cannot.
+2. **`TargetInit::SrcOver` skips what has nothing to draw** (`rasterize_region`). A strip row
+   without commands leaves the target as it is, and in a row of paint fills only the columns of
+   the commands are unpacked, drawn and packed. Not with a root blend target.
+
+### hayro 0.10.0 (`direct.rs` (new), `lib.rs`, `glyph.rs`, `glyph_cache.rs`, `clip.rs`)
+
+1. **`render_into_target`** (new). Renders a page into a caller's RGBA8 buffer. With
+   `RenderSettings::opaque_target` and an opaque background, a cached glyph that can be combined
+   (opaque black, normal blend mode, no soft mask, outside of transparency groups and of
+   vello_cpu layers, not in a pattern or Type 3 glyph) and that lies inside every clip, all of
+   which are axis-aligned rectangles (tracked per push and pop; the page's crop box clip
+   included), is composited into the buffer directly. Before the first such glyph, and before any
+   such glyph that follows other drawing, the context is rendered into the buffer (cleared to the
+   background the first time, `SrcOver` after that) and its commands are cleared. vello_cpu's u8
+   pipeline unpacks and packs the target losslessly, so a page rendered in parts is the same as
+   one rendered at once. After 64 partial renders the remaining glyphs of the page go through
+   vello_cpu as before. If a blend mode other than normal shows up, the page is rendered again
+   without shortcuts, as for combined bitmaps.
+2. **The compositing is vello_cpu's** `(bg * (255 - a) + 255) >> 8 + src` for `src = (0, 0, 0,
+   a)`, checked for every coverage and channel value in `direct::tests`. A coverage of 0 leaves the
+   pixel as it is and a coverage of 255 gives `(0, 0, 0, 255)`.
+3. **Glyph runs.** Each cached glyph keeps its non-zero pixels as runs per row
+   (`CachedGlyph::runs`, built once when the glyph is cached): spans of non-zero coverage that may
+   bridge gaps of up to 4 transparent pixels (compositing those changes nothing), with stretches of
+   at least 8 fully covered pixels split off and written as solid black.
+4. All `pop_clip` calls go through `Renderer::pop_clip`, which keeps the clip tracking in step.
+
+Measured natively (M2, best of 40, 40 dense pages with one embedded TrueType font, against the
+previous commit in the same run): 38.4 to 25.5 ms at 150 dpi, 20.3 to 13.3 ms at 72 dpi.
+
+Upstream PR text: "Composite opaque glyph coverage directly into an opaque target, rendering the
+scene in parts around it (bit-identical)."
+
 ## Not done, upstream opportunity
 
 With the above, the remaining cost of a page that paints through a page-sized soft mask is in

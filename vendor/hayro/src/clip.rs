@@ -9,6 +9,7 @@ impl Renderer<'_> {
         self.ctx.set_fill_rule(convert_fill_rule(fill));
         self.ctx.set_transform(Affine::IDENTITY);
         self.ctx.push_clip_path(clip_path);
+        self.track_clip(crate::direct::path_rect(clip_path));
 
         self.ctx.set_transform(old_transform);
     }
@@ -21,9 +22,11 @@ impl Renderer<'_> {
         self.ctx.set_fill_rule(convert_fill_rule(FillRule::NonZero));
         self.ctx.set_transform(Affine::IDENTITY);
         self.ctx.push_clip_rect(rect);
+        self.track_clip(crate::direct::full_pixels(*rect));
     }
 
     pub(super) fn pop_clip(&mut self) {
+        self.clips.pop();
         self.ctx.pop_clip();
     }
 }

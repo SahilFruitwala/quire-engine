@@ -67,6 +67,15 @@ pub(crate) trait Dispatcher: Debug + Send {
     );
     fn pop_layer(&mut self);
     fn reset(&mut self, width: u16, height: u16);
+    /// Drop every recorded command but keep the clip stack (quire patch). Returns `false` if the
+    /// dispatcher cannot do this, in which case nothing was changed.
+    /// Whether anything was drawn since the last reset (quire patch). `true` if unknown.
+    fn has_commands(&self) -> bool {
+        true
+    }
+    fn clear_commands(&mut self, _width: u16, _height: u16) -> bool {
+        false
+    }
     fn flush(&mut self);
     fn rasterize(
         &self,

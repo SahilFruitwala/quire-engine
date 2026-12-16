@@ -625,6 +625,10 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
         fill_region_solid(region, px);
         return;
     }
+    // quire patch: drawing over the target, a row without commands leaves it as it is.
+    if !has_cmds && matches!(target_init, TargetInit::SrcOver) && !root_is_blend_target {
+        return;
+    }
     let isolate_bg = root_is_blend_target
         && has_cmds
         && match target_init {
@@ -652,6 +656,21 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
         if right_start < x1 {
             fill_region_solid(&mut region.sub_span(right_start - x0, x1 - right_start), px);
         }
+        span = extent;
+        packed = Some((left_end - x0, right_start - left_end));
+    }
+    // quire patch: drawing over the target, the columns outside of every command stay as they
+    // are, so only the covered span is unpacked, drawn and packed.
+    if packed.is_none()
+        && !isolate_bg
+        && matches!(target_init, TargetInit::SrcOver)
+        && let Some(extent) = row_extent(row).and_then(|e| e.intersect(span))
+        && (extent.pixel_x() > span.pixel_x() || extent.pixel_end() < span.pixel_end())
+    {
+        let rs = region.span();
+        let (x0, x1) = (rs.pixel_x(), rs.pixel_end());
+        let left_end = extent.pixel_x().clamp(x0, x1);
+        let right_start = extent.pixel_end().clamp(left_end, x1);
         span = extent;
         packed = Some((left_end - x0, right_start - left_end));
     }

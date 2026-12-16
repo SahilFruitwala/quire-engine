@@ -202,7 +202,7 @@ impl Renderer<'_> {
 
     fn finish_run(&mut self, clip_path: Option<BezPath>) {
         if clip_path.is_some() {
-            self.ctx.pop_clip();
+            self.pop_clip();
         }
     }
 
@@ -219,6 +219,13 @@ impl Renderer<'_> {
                 let (width, height) = (i32::from(self.ctx.width()), i32::from(self.ctx.height()));
                 let mut batch = GlyphBatch::default();
                 let clip_path = self.begin_fill_run(props, Rect::ZERO);
+                // quire patch: where opaque black glyphs may be composited into the target
+                // directly, see `direct.rs`.
+                let direct_bounds = if batching && self.direct_available() {
+                    self.clip_bounds()
+                } else {
+                    None
+                };
                 for glyph in glyph_run.glyphs() {
                     let Glyph::Outline(outline) = &**glyph else {
                         continue;
@@ -243,6 +250,18 @@ impl Renderer<'_> {
                                 || glyph.y >= height
                             {
                                 continue;
+                            }
+                            if let Some((cx0, cy0, cx1, cy1)) = direct_bounds
+                                && glyph.x >= cx0
+                                && glyph.y >= cy0
+                                && glyph.right() <= cx1
+                                && glyph.bottom() <= cy1
+                            {
+                                // Everything held back has to be drawn before this glyph.
+                                self.flush_glyphs(&mut batch, color);
+                                if self.draw_glyph_direct(&glyph) {
+                                    continue;
+                                }
                             }
                             if !batch.accepts(&glyph) {
                                 self.flush_glyphs(&mut batch, color);

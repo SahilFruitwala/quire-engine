@@ -29,6 +29,94 @@ pub(crate) struct CachedGlyph {
     coverage: Mask,
     x: i32,
     y: i32,
+    /// The pixels of `coverage` that are not transparent, as runs (quire patch, see
+    /// `direct.rs`).
+    pub(crate) runs: Vec<CoverageRun>,
+}
+
+/// Pixels `x..x + len` of row `y` of a glyph bitmap, all fully covered (`solid`) or all partly
+/// covered (quire patch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CoverageRun {
+    pub(crate) y: u16,
+    pub(crate) x: u16,
+    pub(crate) len: u16,
+    pub(crate) solid: bool,
+}
+
+/// Split the non-zero pixels of a `width` wide coverage map into runs.
+///
+/// A run of fully covered pixels is only split off when it is long enough to be worth it; other
+/// runs may contain a few transparent or fully covered pixels, which the blend leaves as they are
+/// or turns black, so compositing a run gives the same result as compositing each of its pixels.
+pub(crate) fn coverage_runs(data: &[u8], width: u16) -> Vec<CoverageRun> {
+    /// Transparent gaps up to this long are composited along with the pixels around them.
+    const MAX_GAP: usize = 4;
+    /// Fully covered stretches at least this long become runs of their own.
+    const MIN_SOLID: usize = 8;
+
+    let mut runs = Vec::new();
+    if width == 0 {
+        return runs;
+    }
+    for (y, row) in data.chunks_exact(usize::from(width)).enumerate() {
+        let mut push = |start: usize, end: usize, solid: bool| {
+            if end > start {
+                runs.push(CoverageRun {
+                    y: y as u16,
+                    x: start as u16,
+                    len: (end - start) as u16,
+                    solid,
+                });
+            }
+        };
+        let mut x = 0;
+        while x < row.len() {
+            if row[x] == 0 {
+                x += 1;
+                continue;
+            }
+            // A span of non-zero pixels, bridging short gaps.
+            let start = x;
+            let mut end = x;
+            while x < row.len() {
+                if row[x] != 0 {
+                    x += 1;
+                    end = x;
+                } else if row[x..]
+                    .iter()
+                    .take(MAX_GAP + 1)
+                    .position(|&c| c != 0)
+                    .is_some()
+                {
+                    x += 1;
+                } else {
+                    break;
+                }
+            }
+            x = end;
+            // Split off long fully covered stretches.
+            let mut run_start = start;
+            let mut i = start;
+            while i < end {
+                if row[i] == 255 {
+                    let solid_start = i;
+                    while i < end && row[i] == 255 {
+                        i += 1;
+                    }
+                    if i - solid_start >= MIN_SOLID {
+                        push(run_start, solid_start, false);
+                        push(solid_start, i, true);
+                        run_start = i;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            push(run_start, end, false);
+        }
+    }
+    runs
 }
 
 /// A cached glyph at its position on the target.
@@ -54,6 +142,14 @@ impl PlacedGlyph {
 
     pub(crate) fn bottom(&self) -> i32 {
         self.y + self.height()
+    }
+
+    pub(crate) fn coverage(&self) -> &Mask {
+        &self.cached.coverage
+    }
+
+    pub(crate) fn runs(&self) -> &[CoverageRun] {
+        &self.cached.runs
     }
 
     pub(crate) fn cached_coverage(&self) -> Mask {
@@ -535,9 +631,11 @@ fn rasterize(outline: &BezPath, transform: Affine) -> Option<Option<CachedGlyph>
         data[idx] = (coverage.min(1.0) * 255.0).round() as u8;
     });
 
+    let runs = coverage_runs(&data, width);
     Some(Some(CachedGlyph {
         coverage: Mask::from_parts(data, width, height),
         x: x0 as i32,
         y: y0 as i32,
+        runs,
     }))
 }

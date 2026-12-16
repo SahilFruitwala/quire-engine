@@ -26,7 +26,6 @@ use std::cell::RefCell;
 use std::fmt;
 use std::sync::Arc;
 
-use hayro::RenderSettings;
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_syntax::DecryptionError;
@@ -34,7 +33,8 @@ use hayro::hayro_syntax::LoadPdfError;
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::vello_cpu::{PixmapMut, RasterizerSettings, RenderContext, Resources, TargetInit};
+use hayro::vello_cpu::{RenderContext, Resources};
+use hayro::{DirectTarget, RenderSettings};
 
 use crate::doc_cache::PdfCell;
 
@@ -270,31 +270,29 @@ impl Document {
             let ctx = &mut raster.ctx;
             let transform = Affine::scale_non_uniform(f64::from(scale), f64::from(scale))
                 * page.initial_transform(true).to_kurbo();
+
+            let len = target_w as usize * target_h as usize * 4;
+            // `resize` only writes the bytes beyond the old length; the rasterizer overwrites the rest.
+            buf.resize(len, 0);
+            // hayro renders into `buf` itself: it composites opaque black glyphs straight into it
+            // and renders the rest of the page around them (see `DirectTarget`).
             caches.render.with_page(|cache| {
-                hayro::render_into(
+                hayro::render_into_target(
                     page,
                     cache,
                     &interpreter_settings,
                     &render_settings,
                     ctx,
                     transform,
+                    DirectTarget {
+                        data: buf,
+                        width: w16,
+                        height: h16,
+                        resources: &mut raster.resources,
+                        background: WHITE,
+                    },
                 );
             });
-            ctx.flush();
-
-            let len = target_w as usize * target_h as usize * 4;
-            // `resize` only writes the bytes beyond the old length; the rasterizer overwrites the rest.
-            buf.resize(len, 0);
-            let target = PixmapMut::new(ctx.width(), ctx.height(), buf)
-                .expect("buffer length equals width * height * 4");
-            ctx.render_with(
-                target,
-                &mut raster.resources,
-                RasterizerSettings {
-                    target_init: TargetInit::Clear(WHITE),
-                    ..Default::default()
-                },
-            );
             *self.raster.borrow_mut() = Some(raster);
             Ok((target_w, target_h))
         })

@@ -61,6 +61,7 @@ use vello_cpu::peniko::{Compose, Fill, Mix};
 use vello_cpu::{Mask, Pixmap, RenderContext, peniko};
 
 mod clip;
+mod direct;
 mod glyph;
 mod glyph_cache;
 mod image;
@@ -99,9 +100,9 @@ impl GlobalState {
     }
 }
 
-pub(crate) struct Renderer<'a> {
-    global: &'a GlobalState,
-    pub(crate) ctx: &'a mut RenderContext,
+pub(crate) struct Renderer<'r> {
+    global: &'r GlobalState,
+    pub(crate) ctx: &'r mut RenderContext,
     pub(crate) inside_pattern: bool,
     pub(crate) soft_mask_cache: FxHashMap<u128, Mask>,
     pub(crate) in_type3_glyph: bool,
@@ -115,6 +116,12 @@ pub(crate) struct Renderer<'a> {
     pub(crate) batched_glyphs: bool,
     /// The glyphs drawn on this page so far.
     pub(crate) glyph_memo: GlyphMemo,
+    /// The pixels each pushed clip covers completely, if known (quire patch).
+    pub(crate) clips: Vec<direct::ClipRect>,
+    /// Where glyphs are drawn directly, if anywhere (quire patch).
+    pub(crate) direct: Option<&'r mut dyn direct::DirectOps>,
+    /// `Some(false)` while glyphs may be drawn directly.
+    pub(crate) direct_disabled: Option<bool>,
 }
 
 impl<'r> Renderer<'r> {
@@ -130,6 +137,9 @@ impl<'r> Renderer<'r> {
             blend_seen: false,
             batched_glyphs: false,
             glyph_memo: GlyphMemo::default(),
+            clips: Vec::new(),
+            direct: None,
+            direct_disabled: None,
         }
     }
 
@@ -372,6 +382,71 @@ pub fn render_into<'a>(
     }
 }
 
+pub use direct::DirectTarget;
+
+/// Render a page into `target` with the given transform, using `ctx` for the drawing (quire
+/// patch).
+///
+/// The result is the same as [`render_into`] followed by rendering `ctx` into the target cleared
+/// to `target.background`, but with [`RenderSettings::opaque_target`] set and an opaque
+/// background, opaque black glyphs are composited into the target directly. The context must not
+/// contain anything that was drawn before.
+pub fn render_into_target<'a>(
+    page: &'a Page<'a>,
+    cache: &RenderCache<'a>,
+    interpreter_settings: &InterpreterSettings,
+    render_settings: &RenderSettings,
+    ctx: &mut RenderContext,
+    transform: Affine,
+    target: DirectTarget<'_>,
+) {
+    let use_direct = render_settings.opaque_target
+        && target.background.components[3] == 1.0
+        && ctx.can_clear_commands();
+    let mut state = direct::DirectState::new(target);
+
+    if !use_direct {
+        render_into(
+            page,
+            cache,
+            interpreter_settings,
+            render_settings,
+            ctx,
+            transform,
+        );
+        state.render_fresh(ctx);
+        return;
+    }
+
+    let redo = render_page_with(
+        page,
+        cache,
+        interpreter_settings,
+        render_settings,
+        ctx,
+        transform,
+        true,
+        Some(&mut state),
+    );
+    if redo {
+        // Something was drawn with a blend mode after all: the shortcuts of an opaque target were
+        // not exact. Draw the whole page again without them.
+        ctx.reset();
+        render_page(
+            page,
+            cache,
+            interpreter_settings,
+            render_settings,
+            ctx,
+            transform,
+            false,
+        );
+        state.render_fresh(ctx);
+    } else {
+        state.finish(ctx);
+    }
+}
+
 /// Draw the page, and return whether it has to be drawn again because the shortcuts of an opaque
 /// target were used for something that turned out not to be drawn onto an opaque target.
 fn render_page<'a>(
@@ -382,6 +457,29 @@ fn render_page<'a>(
     ctx: &mut RenderContext,
     transform: Affine,
     opaque_target: bool,
+) -> bool {
+    render_page_with(
+        page,
+        cache,
+        interpreter_settings,
+        render_settings,
+        ctx,
+        transform,
+        opaque_target,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_page_with<'a>(
+    page: &'a Page<'a>,
+    cache: &RenderCache<'a>,
+    interpreter_settings: &InterpreterSettings,
+    render_settings: &RenderSettings,
+    ctx: &mut RenderContext,
+    transform: Affine,
+    opaque_target: bool,
+    direct: Option<&mut direct::DirectState<'_>>,
 ) -> bool {
     let target = Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64);
     let mut state = Context::new(
@@ -399,6 +497,10 @@ fn render_page<'a>(
     let global = GlobalState::new(cache, render_settings);
     let mut device = Renderer::new(ctx, &global);
     device.opaque_target = opaque_target;
+    if let Some(direct) = direct {
+        device.direct = Some(direct);
+        device.direct_disabled = Some(false);
+    }
     let crop_box = page.intersected_crop_box().to_kurbo();
     let [a, b, c, d, _, _] = transform.as_coeffs();
     let axis_aligned = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
@@ -410,6 +512,7 @@ fn render_page<'a>(
     if clip_crop_box {
         device.ctx.set_transform(transform);
         device.ctx.push_clip_rect(&crop_box);
+        device.track_clip(direct::transformed_rect(crop_box, transform));
     }
 
     interpret_page(page, &mut state, &mut device);
@@ -418,7 +521,8 @@ fn render_page<'a>(
         device.pop_clip();
     }
 
-    device.batched_glyphs && device.blend_seen
+    let used = device.direct.as_deref_mut().is_some_and(|d| d.flags().used);
+    (device.batched_glyphs || used) && device.blend_seen
 }
 
 #[doc(hidden)]
