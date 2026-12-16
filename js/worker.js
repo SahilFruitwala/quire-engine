@@ -80,6 +80,11 @@ self.addEventListener("message", async (event) => {
         replyBytes(id, requireDoc(docId).save(payload?.options));
         break;
       }
+      case "saveToTarget": {
+        const result = requireDoc(docId).saveToTarget(payload.options);
+        self.postMessage({ id, ok: true, result }, [result.bytes.buffer]);
+        break;
+      }
       case "extractPages": {
         replyBytes(id, requireDoc(docId).extractPages(payload.pages, payload.options));
         break;

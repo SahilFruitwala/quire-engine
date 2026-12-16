@@ -17,7 +17,10 @@ import type {
   PageSize,
   RedactOptions,
   RenderedPage,
+  SaveDocumentOptions,
   SaveOptions,
+  SaveToTargetOptions,
+  SaveToTargetResult,
   SearchMatch,
   SignatureInfo,
   TextItem,
@@ -34,7 +37,8 @@ export interface WorkerDocumentHandle {
   search(query: string, options?: { caseSensitive?: boolean }): Promise<SearchMatch[]>;
   formFields(): Promise<FormField[]>;
   annotations(page: number): Promise<AnnotationInfo[]>;
-  save(options?: SaveOptions): Promise<Uint8Array>;
+  save(options?: SaveDocumentOptions): Promise<Uint8Array>;
+  saveToTarget(options: SaveToTargetOptions): Promise<SaveToTargetResult>;
   extractPages(pages: number[], options?: SaveOptions): Promise<Uint8Array>;
   reorderPages(order: number[], options?: SaveOptions): Promise<Uint8Array>;
   deletePages(pagesToDelete: number[], options?: SaveOptions): Promise<Uint8Array>;

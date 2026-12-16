@@ -8,7 +8,7 @@ use crate::ops::{
     Metadata, OutlineItem, SaveOptions, metadata_to_json, outline_to_json, search_matches_to_json,
 };
 use crate::text::text_items_to_json;
-use crate::{Document, EngineError, RedactOptions, RenderedPage};
+use crate::{Document, EngineError, ImageOptions, RedactOptions, RenderedPage, TargetOptions};
 
 fn to_js_err(err: EngineError) -> JsValue {
     JsValue::from_str(&format!("{}:{}", err.code(), err))
@@ -37,6 +37,34 @@ impl WasmRenderedPage {
     #[wasm_bindgen(js_name = takeData)]
     pub fn take_data(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.rgba)
+    }
+}
+
+/// Result of `saveToTarget`: the bytes plus which ladder step produced them.
+#[wasm_bindgen]
+pub struct WasmTargetResult {
+    bytes: Vec<u8>,
+    step: Option<u32>,
+    fits: bool,
+}
+
+#[wasm_bindgen]
+impl WasmTargetResult {
+    /// Take ownership of the saved PDF bytes (copies once into a JS `Uint8Array`).
+    #[wasm_bindgen(js_name = takeBytes)]
+    pub fn take_bytes(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes)
+    }
+
+    /// 1-based ladder step, or `undefined` for lossless.
+    #[wasm_bindgen(getter)]
+    pub fn step(&self) -> Option<u32> {
+        self.step
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn fits(&self) -> bool {
+        self.fits
     }
 }
 
@@ -115,6 +143,59 @@ impl WasmDocument {
 
     pub fn save(&self, compress: bool) -> Result<Vec<u8>, JsValue> {
         self.inner.save(SaveOptions { compress }).map_err(to_js_err)
+    }
+
+    /// `save` with lossy image recompression. `0` for `max_dpi`, `bilevel` and `min_ssim` means
+    /// "off".
+    #[wasm_bindgen(js_name = saveWithImages)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_with_images(
+        &self,
+        compress: bool,
+        quality: u8,
+        max_dpi: u32,
+        grayscale: bool,
+        bilevel: u32,
+        min_ssim: u32,
+        min_quality: u8,
+    ) -> Result<Vec<u8>, JsValue> {
+        let images = ImageOptions {
+            quality,
+            max_dpi: (max_dpi > 0).then_some(max_dpi),
+            grayscale,
+            bilevel: (bilevel > 0).then_some(bilevel),
+            min_ssim: (min_ssim > 0).then(|| min_ssim.min(1000) as u16),
+            min_quality,
+        };
+        self.inner
+            .save_with_images(SaveOptions { compress }, &images)
+            .map_err(to_js_err)
+    }
+
+    /// Save with the gentlest settings that fit `target` bytes (a JS number).
+    #[wasm_bindgen(js_name = saveToTarget)]
+    pub fn save_to_target(
+        &self,
+        target: f64,
+        grayscale: bool,
+    ) -> Result<WasmTargetResult, JsValue> {
+        if !target.is_finite() || target < 0.0 {
+            return Err(to_js_err(EngineError::InvalidArgument(
+                "target must be a non-negative finite number of bytes".to_string(),
+            )));
+        }
+        let r = self
+            .inner
+            .save_to_target(&TargetOptions {
+                target: target as u64,
+                grayscale,
+            })
+            .map_err(to_js_err)?;
+        Ok(WasmTargetResult {
+            bytes: r.bytes,
+            step: r.step.map(|s| s as u32),
+            fits: r.fits,
+        })
     }
 
     #[wasm_bindgen(js_name = extractPages)]

@@ -7,12 +7,14 @@ pub mod attachments;
 pub mod encrypt;
 pub mod fonts;
 pub mod forms;
+pub mod images;
 pub mod labels;
 pub mod ops;
 pub mod redact;
 mod redact_image;
 mod redact_vector;
 pub mod signatures;
+pub mod target;
 pub mod text;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
@@ -33,10 +35,12 @@ pub use annots::{AnnotationInfo, ImageStamp, NewAnnotation, TextStamp};
 pub use attachments::AttachmentInfo;
 pub use encrypt::{EncryptOptions, Permissions};
 pub use forms::FormField;
+pub use images::ImageOptions;
 pub use labels::{PageLabelRange, PageLabelStyle};
 pub use ops::{Metadata, OutlineItem, SaveOptions, SearchMatch};
 pub use redact::RedactOptions;
 pub use signatures::SignatureInfo;
+pub use target::{TARGET_LADDER, TargetOptions, TargetResult};
 pub use text::TextItem;
 
 /// Maximum rendered dimension in pixels per axis to prevent OOM in WASM linear memory.
@@ -236,6 +240,23 @@ impl Document {
     /// Save / rewrite document cleanly (optionally with lossless Flate compression & GC).
     pub fn save(&self, opts: SaveOptions) -> Result<Vec<u8>, EngineError> {
         ops::save_document(self, opts)
+    }
+
+    /// Like [`Document::save`], additionally recompressing the document's images (downsampling,
+    /// JPEG re-encoding, gray conversion, 1-bit scans) as described by `images`.
+    pub fn save_with_images(
+        &self,
+        opts: SaveOptions,
+        images: &ImageOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        ops::save_document_with_images(self, opts, Some(images))
+    }
+
+    /// Save with the gentlest settings whose output fits `opts.target` bytes: lossless compress
+    /// first, then the increasingly lossy steps of [`TARGET_LADDER`]. When nothing fits, the
+    /// smallest output is returned with `fits` false.
+    pub fn save_to_target(&self, opts: &TargetOptions) -> Result<TargetResult, EngineError> {
+        target::save_to_target(self, opts)
     }
 
     /// Save / rewrite document encrypted with AES-128 (Standard Security Handler V=4/R=4).

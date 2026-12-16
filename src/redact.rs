@@ -378,7 +378,7 @@ fn apply_xobject_edits(
     res
 }
 
-fn numeric_operands(instr: &Instruction<'_, '_>) -> Vec<f64> {
+pub(crate) fn numeric_operands(instr: &Instruction<'_, '_>) -> Vec<f64> {
     instr
         .operands()
         .filter_map(|o| match o {
@@ -388,14 +388,14 @@ fn numeric_operands(instr: &Instruction<'_, '_>) -> Vec<f64> {
         .collect()
 }
 
-fn first_name_operand(instr: &Instruction<'_, '_>) -> Option<Vec<u8>> {
+pub(crate) fn first_name_operand(instr: &Instruction<'_, '_>) -> Option<Vec<u8>> {
     instr.operands().next().and_then(|o| match o {
         Object::Name(n) => Some(n.as_ref().to_vec()),
         _ => None,
     })
 }
 
-fn form_matrix(form: &Stream<'_>) -> Affine {
+pub(crate) fn form_matrix(form: &Stream<'_>) -> Affine {
     form.dict()
         .get::<Array<'_>>(b"Matrix")
         .and_then(|a| affine_from(&a.iter::<f64>().collect::<Vec<_>>()))

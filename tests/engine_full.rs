@@ -1598,3 +1598,399 @@ mod media_redaction {
         assert_eq!(at(386, 5), [230, 230, 230], "background");
     }
 }
+
+/// Lossy image optimisation (`save_with_images`) and `save_to_target`.
+mod image_optimization {
+    use std::io::Write as _;
+    use std::sync::Arc;
+
+    use hayro::hayro_syntax::Pdf;
+    use hayro::hayro_syntax::object::stream::ImageDecodeParams;
+    use hayro::hayro_syntax::object::{Array, Name, Stream};
+    use quire_engine::{Document, ImageOptions, SaveOptions, TARGET_LADDER, TargetOptions};
+
+    use super::build_pdf_from_objects;
+
+    const SAVE: SaveOptions = SaveOptions { compress: true };
+
+    fn flate(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).expect("flate");
+        e.finish().expect("flate finish")
+    }
+
+    fn stream_obj(dict: &str, data: &[u8]) -> Vec<u8> {
+        let mut v = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+        v.extend_from_slice(data);
+        v.extend_from_slice(b"\nendstream");
+        v
+    }
+
+    /// Deterministic photographic-ish samples: smooth gradients plus a little noise.
+    fn photo(w: usize, h: usize, comps: usize) -> Vec<u8> {
+        let mut state = 0x1234_5678_u32;
+        let mut out = Vec::with_capacity(w * h * comps);
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..comps {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let noise = ((state >> 24) % 9) as f64 - 4.0;
+                    let base = 128.0
+                        + 90.0 * ((x as f64 / 70.0) + c as f64).sin() * ((y as f64 / 90.0).cos())
+                        + 20.0 * (((x + y) as f64) / 300.0);
+                    out.push((base + noise).clamp(0.0, 255.0) as u8);
+                }
+            }
+        }
+        out
+    }
+
+    const IMG_DICT: &str = "/Type /XObject /Subtype /Image /BitsPerComponent 8";
+
+    /// One page 400x300 drawing object 5 at `size`x`size` points; `pages` pages share the image.
+    fn pdf_with_image(image_obj: Vec<u8>, size: u32, pages: usize) -> Vec<u8> {
+        let content = format!("q {size} 0 0 {size} 50 50 cm /Im0 Do Q\n");
+        let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 7 + i)).collect();
+        let mut objs = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!(
+                "<< /Type /Pages /Kids [{}] /Count {pages} >>",
+                kids.join(" ")
+            )
+            .into_bytes(),
+            b"<< >>".to_vec(),
+            b"<< >>".to_vec(),
+            image_obj,
+            stream_obj("", content.as_bytes()),
+        ];
+        for _ in 0..pages {
+            objs.push(
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 6 0 R >>"
+                    .to_vec(),
+            );
+        }
+        build_pdf_from_objects(&objs, 1)
+    }
+
+    fn rgb_photo_pdf(w: usize, h: usize, size: u32, pages: usize) -> Vec<u8> {
+        let image = stream_obj(
+            &format!(
+                "{IMG_DICT} /Width {w} /Height {h} /ColorSpace /DeviceRGB /Filter /FlateDecode"
+            ),
+            &flate(&photo(w, h, 3)),
+        );
+        pdf_with_image(image, size, pages)
+    }
+
+    #[derive(Debug)]
+    struct Img {
+        id: u32,
+        w: i64,
+        h: i64,
+        filter: String,
+        cs: String,
+        raw: Vec<u8>,
+        decoded: Vec<u8>,
+    }
+
+    fn images(bytes: &[u8], page: usize) -> Vec<Img> {
+        let pdf = Pdf::new(Arc::new(bytes.to_vec())).expect("parse");
+        let res = pdf.pages()[page].resources().clone();
+        res.x_objects
+            .keys()
+            .filter_map(|k| {
+                let s = res.x_objects.get::<Stream<'_>>(k.as_ref())?;
+                let d = s.dict();
+                let cs = d
+                    .get::<Name<'_>>(b"ColorSpace")
+                    .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
+                    .or_else(|| {
+                        let a = d.get::<Array<'_>>(b"ColorSpace")?;
+                        let n = a.iter::<Name<'_>>().next()?;
+                        Some(String::from_utf8_lossy(n.as_ref()).into_owned())
+                    })
+                    .unwrap_or_default();
+                Some(Img {
+                    id: s.obj_id().obj_number,
+                    w: d.get::<i64>(b"Width")?,
+                    h: d.get::<i64>(b"Height")?,
+                    filter: d
+                        .get::<Name<'_>>(b"Filter")
+                        .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
+                        .unwrap_or_default(),
+                    cs,
+                    raw: s.raw_data().to_vec(),
+                    decoded: s
+                        .decoded_image(&ImageDecodeParams {
+                            width: d.get::<u32>(b"Width")?,
+                            height: d.get::<u32>(b"Height")?,
+                            bpc: Some(8),
+                            ..ImageDecodeParams::default()
+                        })
+                        .map(|r| r.data.to_vec())
+                        .unwrap_or_default(),
+                })
+            })
+            .collect()
+    }
+
+    fn opts() -> ImageOptions {
+        ImageOptions {
+            quality: 75,
+            max_dpi: Some(150),
+            ..ImageOptions::default()
+        }
+    }
+
+    fn assert_renders(bytes: &[u8]) {
+        let doc = Document::open(bytes.to_vec(), None).expect("reopen");
+        let page = doc.render(0, 72.0).expect("render");
+        assert!(page.rgba.iter().any(|&b| b != 255), "page is not blank");
+    }
+
+    /// Mean absolute RGB difference (0..1) of two documents' first pages at 72 dpi.
+    fn render_diff(a: &Document, b: &[u8]) -> f64 {
+        let b = Document::open(b.to_vec(), None).expect("reopen");
+        let (ra, rb) = (a.render(0, 72.0).expect("a"), b.render(0, 72.0).expect("b"));
+        assert_eq!((ra.width, ra.height), (rb.width, rb.height));
+        let sum: u64 = ra
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rb.rgba.as_chunks::<4>().0)
+            .map(|(p, q)| (0..3).map(|i| u64::from(p[i].abs_diff(q[i]))).sum::<u64>())
+            .sum();
+        sum as f64 / (f64::from(ra.width) * f64::from(ra.height) * 3.0 * 255.0)
+    }
+
+    #[test]
+    fn downsamples_to_max_dpi_and_shrinks() {
+        let doc = Document::open(rgb_photo_pdf(1200, 1200, 144, 1), None).expect("open");
+        let lossless = doc.save(SAVE).expect("lossless");
+        let out = doc.save_with_images(SAVE, &opts()).expect("lossy");
+        let img = &images(&out, 0)[0];
+        assert!(
+            (299..=301).contains(&img.w) && (299..=301).contains(&img.h),
+            "{img:?}"
+        );
+        assert_eq!(img.filter, "DCTDecode");
+        assert_eq!(img.cs, "DeviceRGB");
+        assert!(
+            out.len() * 4 < lossless.len(),
+            "{} vs {}",
+            out.len(),
+            lossless.len()
+        );
+        assert_renders(&out);
+    }
+
+    #[test]
+    fn plain_save_keeps_images_untouched() {
+        let doc = Document::open(rgb_photo_pdf(600, 600, 144, 1), None).expect("open");
+        let img = &images(&doc.save(SAVE).expect("save"), 0)[0];
+        assert_eq!((img.w, img.filter.as_str()), (600, "FlateDecode"));
+        assert_eq!(img.decoded, photo(600, 600, 3));
+    }
+
+    #[test]
+    fn grayscale_converts_to_device_gray() {
+        let doc = Document::open(rgb_photo_pdf(800, 800, 144, 1), None).expect("open");
+        let o = ImageOptions {
+            grayscale: true,
+            max_dpi: None,
+            ..opts()
+        };
+        let out = doc.save_with_images(SAVE, &o).expect("gray");
+        let img = &images(&out, 0)[0];
+        assert_eq!(img.cs, "DeviceGray");
+        assert_eq!((img.w, img.h), (800, 800));
+        assert_eq!(img.filter, "DCTDecode");
+        assert_eq!(img.decoded.len(), 800 * 800);
+        assert_renders(&out);
+        assert!(render_diff(&doc, &out) < 0.05);
+    }
+
+    #[test]
+    fn never_makes_an_image_larger() {
+        // A flat, highly compressible Flate image: JPEG would be bigger, so it is kept.
+        let flat = vec![200u8; 300 * 300 * 3];
+        let image = stream_obj(
+            &format!(
+                "{IMG_DICT} /Width 300 /Height 300 /ColorSpace /DeviceRGB /Filter /FlateDecode"
+            ),
+            &flate(&flat),
+        );
+        let doc = Document::open(pdf_with_image(image, 300, 1), None).expect("open");
+        let img = &images(&doc.save_with_images(SAVE, &opts()).expect("save"), 0)[0];
+        assert_eq!((img.w, img.filter.as_str()), (300, "FlateDecode"));
+        assert_eq!(img.decoded, flat);
+
+        // A low-quality JPEG re-encoded at quality 95 would grow, so the bytes stay.
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 30)
+            .encode(&photo(400, 400, 3), 400, 400, jpeg_encoder::ColorType::Rgb)
+            .expect("jpeg");
+        let image = stream_obj(
+            &format!("{IMG_DICT} /Width 400 /Height 400 /ColorSpace /DeviceRGB /Filter /DCTDecode"),
+            &jpeg,
+        );
+        let doc = Document::open(pdf_with_image(image, 288, 1), None).expect("open");
+        let o = ImageOptions {
+            quality: 95,
+            ..opts()
+        };
+        let img = &images(&doc.save_with_images(SAVE, &o).expect("save"), 0)[0];
+        assert_eq!((img.w, img.filter.as_str()), (400, "DCTDecode"));
+        assert_eq!(img.raw, jpeg);
+    }
+
+    #[test]
+    fn shared_image_is_encoded_once() {
+        let doc = Document::open(rgb_photo_pdf(1000, 1000, 144, 2), None).expect("open");
+        let out = doc.save_with_images(SAVE, &opts()).expect("lossy");
+        let (a, b) = (&images(&out, 0)[0], &images(&out, 1)[0]);
+        assert_eq!(a.id, b.id, "both pages still share one image object");
+        assert!((299..=301).contains(&a.w), "{a:?}");
+        assert_eq!(a.filter, "DCTDecode");
+        let jpeg_markers = out.windows(2).filter(|w| *w == [0xFF, 0xD8]).count();
+        assert_eq!(jpeg_markers, 1, "one JPEG stream in the file");
+    }
+
+    #[test]
+    fn indexed_images_are_never_jpeg_encoded() {
+        let n = 256usize;
+        let idx: Vec<u8> = (0..n * n).map(|i| ((i / 7 + i / n) % 16) as u8).collect();
+        let palette: String = (0..16)
+            .map(|i| format!("{:02X}{:02X}80", i * 16, 255 - i * 16))
+            .collect();
+        let image = stream_obj(
+            &format!(
+                "{IMG_DICT} /Width {n} /Height {n} /ColorSpace [/Indexed /DeviceRGB 15 <{palette}>]"
+            ),
+            &idx,
+        );
+        let doc = Document::open(pdf_with_image(image, 144, 1), None).expect("open");
+        let o = ImageOptions {
+            max_dpi: Some(50),
+            ..opts()
+        };
+        let out = doc.save_with_images(SAVE, &o).expect("save");
+        let img = &images(&out, 0)[0];
+        assert_ne!(img.filter, "DCTDecode");
+        assert_eq!(img.cs, "Indexed");
+        assert_eq!((img.w, img.h), (n as i64, n as i64));
+        assert_eq!(img.decoded, idx, "indices are untouched");
+    }
+
+    #[test]
+    fn two_tone_scan_becomes_one_bit() {
+        // A 200 dpi "scan": dark text-like blocks on near-white paper, 8.5 x 11 in.
+        let (w, h) = (1700usize, 2200usize);
+        let mut state = 7u32;
+        let mut px = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let n = ((state >> 28) % 6) as u8;
+                let ink = (x / 40 + y / 40) % 3 == 0 && (x % 40) < 28 && (y % 40) < 6;
+                px.push(if ink { n } else { 250 + n.min(5) });
+            }
+        }
+        let image = stream_obj(
+            &format!(
+                "{IMG_DICT} /Width {w} /Height {h} /ColorSpace /DeviceGray /Filter /FlateDecode"
+            ),
+            &flate(&px),
+        );
+        let doc = Document::open(pdf_with_image(image, 612, 1), None).expect("open");
+        let o = ImageOptions {
+            bilevel: Some(150),
+            ..opts()
+        };
+        let out = doc.save_with_images(SAVE, &o).expect("save");
+        let img = &images(&out, 0)[0];
+        assert!((1274..=1276).contains(&img.w), "{img:?}");
+        assert_eq!(img.filter, "FlateDecode");
+        assert!(img.raw.len() < flate(&px).len() / 2);
+        assert_eq!(
+            img.decoded.len(),
+            (img.w as usize).div_ceil(8) * img.h as usize
+        );
+        // Without `bilevel` the same scan is not made 1-bit.
+        let plain = doc.save_with_images(SAVE, &opts()).expect("save");
+        assert_ne!(images(&plain, 0)[0].decoded.len(), img.decoded.len());
+    }
+
+    #[test]
+    fn min_ssim_trades_size_for_similarity() {
+        let doc = Document::open(rgb_photo_pdf(600, 600, 288, 1), None).expect("open");
+        let size = |min_ssim| {
+            let o = ImageOptions {
+                quality: 95,
+                min_quality: 20,
+                min_ssim: Some(min_ssim),
+                max_dpi: None,
+                ..opts()
+            };
+            doc.save_with_images(SAVE, &o).expect("save").len()
+        };
+        let (loose, strict) = (size(600), size(995));
+        assert!(loose < strict, "{loose} vs {strict}");
+    }
+
+    #[test]
+    fn save_to_target_picks_the_gentlest_fitting_step() {
+        let doc = Document::open(rgb_photo_pdf(1200, 1200, 144, 1), None).expect("open");
+        let lossless = doc.save(SAVE).expect("lossless");
+
+        // A generous target is met losslessly.
+        let r = doc
+            .save_to_target(&TargetOptions {
+                target: lossless.len() as u64 + 1000,
+                grayscale: false,
+            })
+            .expect("generous");
+        assert_eq!((r.step, r.fits), (None, true));
+        assert_eq!(images(&r.bytes, 0)[0].w, 1200);
+
+        // A target only a lossy step can meet.
+        let step2 = doc
+            .save_with_images(SAVE, &TARGET_LADDER[1])
+            .expect("step 2");
+        let r = doc
+            .save_to_target(&TargetOptions {
+                target: step2.len() as u64,
+                grayscale: false,
+            })
+            .expect("tight");
+        assert!(r.fits && r.bytes.len() <= step2.len());
+        assert!(matches!(r.step, Some(n) if n <= 2), "{:?}", r.step);
+        assert_renders(&r.bytes);
+
+        // An impossible target gives the smallest output and fits: false.
+        let r = doc
+            .save_to_target(&TargetOptions {
+                target: 100,
+                grayscale: false,
+            })
+            .expect("impossible");
+        assert!(!r.fits);
+        assert!(r.step.is_some());
+        let strongest = doc
+            .save_with_images(SAVE, &TARGET_LADDER[4])
+            .expect("step 5");
+        assert!(r.bytes.len() <= strongest.len());
+        assert_renders(&r.bytes);
+
+        // Grayscale skips the lossless step.
+        let r = doc
+            .save_to_target(&TargetOptions {
+                target: lossless.len() as u64 + 1000,
+                grayscale: true,
+            })
+            .expect("gray");
+        assert!(r.step.is_some() && r.fits);
+        assert_eq!(images(&r.bytes, 0)[0].cs, "DeviceGray");
+    }
+}

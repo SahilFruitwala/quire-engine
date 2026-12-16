@@ -791,6 +791,15 @@ fn build_outline_level(
 
 /// Rewrite/save a single document cleanly (supports lossless compression & decryption drop).
 pub fn save_document(doc: &Document, opts: SaveOptions) -> Result<Vec<u8>, EngineError> {
+    save_document_with_images(doc, opts, None)
+}
+
+/// [`save_document`], optionally recompressing images lossily first.
+pub fn save_document_with_images(
+    doc: &Document,
+    opts: SaveOptions,
+    images: Option<&crate::images::ImageOptions>,
+) -> Result<Vec<u8>, EngineError> {
     let pdf = doc.pdf();
     let pages = pdf.pages();
     let mut builder = PdfBuilder::new();
@@ -798,6 +807,9 @@ pub fn save_document(doc: &Document, opts: SaveOptions) -> Result<Vec<u8>, Engin
     let mut page_ids = Vec::with_capacity(pages.len());
     for page in pages.iter() {
         page_ids.push(graft_page(&mut builder, pdf.xref(), page, &mut id_map));
+    }
+    if let Some(images) = images {
+        crate::images::optimize_images(&mut builder, pdf, &id_map, images);
     }
     let meta = read_metadata(pdf);
     finalize_single_doc(

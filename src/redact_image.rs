@@ -136,7 +136,7 @@ fn for_each_hit_pixel(m: Affine, rects: &[Rect], w: u32, h: u32, mut f: impl FnM
 
 /// The subset of PDF colour spaces whose samples we can blank meaningfully.
 #[derive(Debug, Clone)]
-enum Cs {
+pub(crate) enum Cs {
     Gray,
     Rgb,
     Cmyk,
@@ -150,7 +150,7 @@ enum Cs {
 }
 
 impl Cs {
-    fn comps(&self) -> usize {
+    pub(crate) fn comps(&self) -> usize {
         match self {
             Cs::Gray | Cs::Indexed { .. } => 1,
             Cs::Rgb => 3,
@@ -167,7 +167,7 @@ fn num(o: &Object<'_>) -> Option<f64> {
     }
 }
 
-fn parse_colour_space(
+pub(crate) fn parse_colour_space(
     obj: Object<'_>,
     resources: Option<&Resources<'_>>,
     depth: usize,
@@ -262,7 +262,7 @@ fn rgb_to_components(cs: &Cs, rgb: [f64; 3]) -> Vec<f64> {
     }
 }
 
-fn components_to_rgb(cs: &Cs, c: &[u8]) -> [f64; 3] {
+pub(crate) fn components_to_rgb(cs: &Cs, c: &[u8]) -> [f64; 3] {
     let f = |i: usize| f64::from(c.get(i).copied().unwrap_or(0)) / 255.0;
     match cs {
         Cs::Gray => [f(0); 3],
@@ -331,13 +331,13 @@ fn fill_samples(cs: &Cs, bpc: u8, decode: &[f64], fill: Fill) -> Vec<u32> {
 // ---------------------------------------------------------------------------------------------
 
 /// Packed, row-aligned sample buffer.
-struct Raster {
-    w: u32,
-    h: u32,
-    comps: usize,
-    bpc: u8,
-    stride: usize,
-    data: Vec<u8>,
+pub(crate) struct Raster {
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) comps: usize,
+    pub(crate) bpc: u8,
+    pub(crate) stride: usize,
+    pub(crate) data: Vec<u8>,
 }
 
 impl Raster {
@@ -393,19 +393,19 @@ fn is_raster_filter(f: &Filter) -> bool {
     )
 }
 
-fn get_obj<'a>(dict: &Dict<'a>, long: &[u8], short: &[u8]) -> Option<Object<'a>> {
+pub(crate) fn get_obj<'a>(dict: &Dict<'a>, long: &[u8], short: &[u8]) -> Option<Object<'a>> {
     dict.get::<Object<'_>>(long)
         .or_else(|| dict.get::<Object<'_>>(short))
 }
 
-fn get_u32(dict: &Dict<'_>, long: &[u8], short: &[u8]) -> Option<u32> {
+pub(crate) fn get_u32(dict: &Dict<'_>, long: &[u8], short: &[u8]) -> Option<u32> {
     match get_obj(dict, long, short)? {
         Object::Number(n) => u32::try_from(n.as_i64()).ok(),
         _ => None,
     }
 }
 
-fn get_decode(dict: &Dict<'_>) -> Vec<f64> {
+pub(crate) fn get_decode(dict: &Dict<'_>) -> Vec<f64> {
     match get_obj(dict, b"Decode", b"D") {
         Some(Object::Array(a)) => a.iter::<Object<'_>>().filter_map(|o| num(&o)).collect(),
         _ => Vec::new(),
@@ -423,7 +423,6 @@ enum Role {
 struct Decoded {
     raster: Raster,
     alpha: Option<Vec<u8>>,
-    image_cs: Option<ImageColorSpace>,
 }
 
 /// Decode the sample data of `stream` into a packed raster.
@@ -457,7 +456,6 @@ fn decode_raster(
         return Some(Decoded {
             raster: Raster::new(w, h, comps_hint, bpc, data)?,
             alpha: None,
-            image_cs: None,
         });
     };
     let (dw, dh, dbpc) = (info.width, info.height, info.bits_per_component);
@@ -483,7 +481,6 @@ fn decode_raster(
         raster,
         // JPX alpha channels are returned separately; they become a soft mask later.
         alpha: info.alpha,
-        image_cs: info.color_space,
     })
 }
 
@@ -575,52 +572,13 @@ fn redact_with_role(
             get_obj(dict, b"ImageMask", b"IM"),
             Some(Object::Boolean(true))
         );
-    let cs = if is_mask {
-        None
-    } else if role == Role::SoftMask {
-        Some(Cs::Gray)
+    let (mut raster, alpha, eff_cs) = if is_mask {
+        let Decoded { raster, alpha, .. } = decode_raster(stream, w, h, 1, None, true)?;
+        (raster, alpha, None)
     } else {
-        let obj = get_obj(dict, b"ColorSpace", b"CS");
-        match obj {
-            Some(o) => Some(parse_colour_space(o, Some(env.resources), 0)?),
-            // JPX images may omit the colour space; it is then taken from the codestream.
-            None if stream.filters().contains(&Filter::JpxDecode) => None,
-            None => return None,
-        }
-    };
-    let bpc = if is_mask {
-        1
-    } else {
-        get_u32(dict, b"BitsPerComponent", b"BPC")
-            .and_then(|v| u8::try_from(v).ok())
-            .unwrap_or(8)
-    };
-    // JPX without a dictionary colour space: decode with a provisional gray/RGB guess.
-    let provisional;
-    let cs_ref = match &cs {
-        Some(c) => Some(c),
-        None if !is_mask => {
-            provisional = guess_jpx_cs(stream, w, h);
-            provisional.as_ref()
-        }
-        None => None,
-    };
-    if !is_mask && cs_ref.is_none() {
-        return None;
-    }
-
-    let decoded = decode_raster(stream, w, h, bpc, cs_ref, is_mask)?;
-    let Decoded {
-        mut raster,
-        alpha,
-        image_cs,
-    } = decoded;
-    let eff_cs = match (cs_ref, image_cs) {
-        (Some(c), _) => Some(c.clone()),
-        (None, Some(ImageColorSpace::Gray)) => Some(Cs::Gray),
-        (None, Some(ImageColorSpace::Rgb)) => Some(Cs::Rgb),
-        (None, Some(ImageColorSpace::Cmyk)) => Some(Cs::Cmyk),
-        _ => None,
+        let DecodedImage { raster, cs, alpha } =
+            decode_colour_image(stream, Some(env.resources), role == Role::SoftMask)?;
+        (raster, alpha, Some(cs))
     };
 
     // Blank the hit samples.
@@ -758,6 +716,50 @@ fn redact_with_role(
         return None;
     };
     Some(env.builder.add_flate_stream(pairs, &raster.data))
+}
+
+/// A colour (or soft-mask) image decoded to packed samples.
+pub(crate) struct DecodedImage {
+    pub(crate) raster: Raster,
+    pub(crate) cs: Cs,
+    /// JPX alpha channel, if the codestream carried one.
+    pub(crate) alpha: Option<Vec<u8>>,
+}
+
+/// Decode a non-stencil image XObject (or inline image) into packed samples plus its colour
+/// space. `resources` resolves named colour spaces (inline images). Returns `None` for
+/// unsupported colour spaces, undecodable data or implausibly large images.
+pub(crate) fn decode_colour_image(
+    stream: &Stream<'_>,
+    resources: Option<&Resources<'_>>,
+    soft_mask: bool,
+) -> Option<DecodedImage> {
+    let dict = stream.dict();
+    let w = get_u32(dict, b"Width", b"W")?;
+    let h = get_u32(dict, b"Height", b"H")?;
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_IMAGE_SAMPLES {
+        return None;
+    }
+    let cs = if soft_mask {
+        Some(Cs::Gray)
+    } else {
+        match get_obj(dict, b"ColorSpace", b"CS") {
+            Some(o) => Some(parse_colour_space(o, resources, 0)?),
+            // JPX images may omit the colour space; it is then taken from the codestream.
+            None if stream.filters().contains(&Filter::JpxDecode) => None,
+            None => return None,
+        }
+    };
+    let bpc = get_u32(dict, b"BitsPerComponent", b"BPC")
+        .and_then(|v| u8::try_from(v).ok())
+        .unwrap_or(8);
+    // JPX without a dictionary colour space: decode with a provisional gray/RGB guess.
+    let cs = match cs {
+        Some(c) => c,
+        None => guess_jpx_cs(stream, w, h)?,
+    };
+    let Decoded { raster, alpha, .. } = decode_raster(stream, w, h, bpc, Some(&cs), false)?;
+    Some(DecodedImage { raster, cs, alpha })
 }
 
 /// For JPX streams lacking a `/ColorSpace`, peek at the codestream to learn its layout.

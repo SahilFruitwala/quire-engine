@@ -23,6 +23,43 @@ export interface SaveOptions {
   compress?: boolean;
 }
 
+/** Lossy image recompression applied on `save`. */
+export interface ImageOptimizeOptions {
+  /** JPEG quality 1-100 (with `minSsim`, the highest quality that may be used). Default 75. */
+  quality?: number;
+  /** Downsample images placed at more than this many pixels per inch. Default 150; `0`/`null` keeps pixel sizes. */
+  maxDpi?: number | null;
+  /** Convert colour images to DeviceGray. */
+  grayscale?: boolean;
+  /** Store scanned two-tone images as 1-bit Flate at no more than this dpi (needs a placed size of at least 200 dpi). */
+  bilevel?: number | null;
+  /** Lowest-quality search target: mean 8x8 luma SSIM in thousandths (955 = 0.955). */
+  minSsim?: number | null;
+  /** Lowest quality the `minSsim` search may pick. Default 30. */
+  minQuality?: number;
+}
+
+export interface SaveDocumentOptions extends SaveOptions {
+  /** Recompress images lossily; an image is only replaced when the result is smaller. */
+  images?: ImageOptimizeOptions;
+}
+
+export interface SaveToTargetOptions {
+  /** Largest output wanted, in bytes. */
+  target: number;
+  /** Convert colour images to gray in every try (skips the lossless step). */
+  grayscale?: boolean;
+}
+
+export interface SaveToTargetResult {
+  /** The gentlest result that fits, or the smallest one when nothing fits. */
+  bytes: Uint8Array;
+  /** `null` = lossless compress; otherwise the 1-based lossy step (1 gentlest ... 5 strongest). */
+  step: number | null;
+  /** Whether `bytes` is at most `target`. */
+  fits: boolean;
+}
+
 export interface FillFormOptions extends SaveOptions {
   /** Bake field appearances into page content and remove the interactive form. */
   flatten?: boolean;
@@ -201,7 +238,8 @@ export declare class EngineDocument {
   search(query: string, options?: { caseSensitive?: boolean }): SearchMatch[];
   formFields(): FormField[];
   annotations(page: number): AnnotationInfo[];
-  save(options?: SaveOptions): Uint8Array;
+  save(options?: SaveDocumentOptions): Uint8Array;
+  saveToTarget(options: SaveToTargetOptions): SaveToTargetResult;
   extractPages(pages: number[], options?: SaveOptions): Uint8Array;
   reorderPages(order: number[], options?: SaveOptions): Uint8Array;
   deletePages(pagesToDelete: number[], options?: SaveOptions): Uint8Array;

@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { QuireEngineError, createBlank, merge, open } from "../pkg/node.js";
+import { containsText, photoPdf } from "./image-pdf.mjs";
 
 const DEJAVU = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 const UNICODE_SAMPLE = "Héllo Привет Ωμέγα";
@@ -431,6 +432,61 @@ describe("quire-engine WASM E2E", () => {
       assertUnicodeFound(fl);
     } finally {
       fl.free();
+    }
+  });
+
+  it("recompresses images on save({ images }) and fits a target size with saveToTarget", () => {
+    const source = photoPdf(1000, 144);
+    const doc = open(source);
+    try {
+      const lossless = doc.save({ compress: true });
+      assert.ok(!containsText(lossless, "/DCTDecode"));
+
+      const lossy = doc.save({ compress: true, images: { quality: 75, maxDpi: 150 } });
+      assert.ok(lossy.length * 4 < lossless.length, `${lossy.length} vs ${lossless.length}`);
+      assert.ok(containsText(lossy, "/DCTDecode"));
+      assert.ok(containsText(lossy, "/Width 300"));
+      const gray = doc.save({ images: { grayscale: true, maxDpi: null } });
+      assert.ok(containsText(gray, "/DeviceGray"));
+      assert.ok(containsText(gray, "/Width 1000"));
+      for (const bytes of [lossy, gray]) {
+        const re = open(bytes);
+        try {
+          assert.equal(re.pageCount, 1);
+          assert.equal(re.render(0, 72).width, 400);
+        } finally {
+          re.free();
+        }
+      }
+
+      // Generous target: lossless, step null.
+      const easy = doc.saveToTarget({ target: lossless.length + 1000 });
+      assert.equal(easy.step, null);
+      assert.equal(easy.fits, true);
+      assert.ok(easy.bytes instanceof Uint8Array && easy.bytes.length <= lossless.length + 1000);
+
+      // Tight target: needs a lossy step.
+      const tight = doc.saveToTarget({ target: Math.floor(lossless.length / 5) });
+      assert.equal(tight.fits, true);
+      assert.ok(Number.isInteger(tight.step) && tight.step >= 1 && tight.step <= 5);
+      assert.ok(tight.bytes.length <= lossless.length / 5);
+
+      // Impossible target: smallest output, fits false.
+      const impossible = doc.saveToTarget({ target: 100 });
+      assert.equal(impossible.fits, false);
+      assert.ok(impossible.step >= 1);
+      assert.ok(impossible.bytes.length <= tight.bytes.length);
+
+      const gs = doc.saveToTarget({ target: lossless.length, grayscale: true });
+      assert.ok(gs.step >= 1 && gs.fits);
+      assert.ok(containsText(gs.bytes, "/DeviceGray"));
+
+      assert.throws(
+        () => doc.saveToTarget({ target: -1 }),
+        (err) => err instanceof QuireEngineError && err.code === "invalid-argument",
+      );
+    } finally {
+      doc.free();
     }
   });
 });

@@ -149,10 +149,54 @@ export class EngineDocument {
     }
   }
 
-  /** Save / rewrite PDF cleanly (optionally with lossless Flate compression). */
+  /**
+   * Save / rewrite PDF cleanly (optionally with lossless Flate compression).
+   *
+   * With `options.images`, images are also recompressed lossily: downsampled to `maxDpi`
+   * (default 150; `0`/`null` disables), JPEG-encoded at `quality` (default 75), optionally
+   * converted to gray, turned into 1-bit when they are scanned two-tone pages (`bilevel` dpi),
+   * and quality-tuned by `minSsim` (thousandths) down to `minQuality` (default 30). An image is
+   * only replaced when the result is smaller.
+   */
   save(options) {
     try {
-      return this.#assertOpen().save(Boolean(options?.compress));
+      const doc = this.#assertOpen();
+      const images = options?.images;
+      if (!images) return doc.save(Boolean(options?.compress));
+      const num = (v) => (v === undefined || v === null ? 0 : Math.max(0, Math.round(Number(v))));
+      return doc.saveWithImages(
+        Boolean(options?.compress),
+        images.quality === undefined ? 75 : Math.min(100, Math.max(1, Math.round(images.quality))),
+        images.maxDpi === undefined ? 150 : num(images.maxDpi),
+        Boolean(images.grayscale),
+        num(images.bilevel),
+        num(images.minSsim),
+        images.minQuality === undefined ? 30 : Math.min(100, Math.max(1, Math.round(images.minQuality))),
+      );
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /**
+   * Save with the gentlest settings that fit `options.target` bytes: lossless compress first,
+   * then increasingly lossy image recompression (5 steps). `step` is `null` for lossless or the
+   * 1-based ladder step; when nothing fits, the smallest output is returned with `fits: false`.
+   * `grayscale` converts colour images in every try (and skips the lossless step).
+   */
+  saveToTarget(options) {
+    try {
+      const target = Number(options?.target);
+      if (!Number.isFinite(target) || target < 0) {
+        throw new QuireEngineError("invalid-argument", "target must be a non-negative number of bytes");
+      }
+      const result = this.#assertOpen().saveToTarget(target, Boolean(options?.grayscale));
+      try {
+        const step = result.step;
+        return { bytes: result.takeBytes(), step: step === undefined ? null : step, fits: result.fits };
+      } finally {
+        result.free();
+      }
     } catch (err) {
       throw wrapWasmError(err);
     }

@@ -56,6 +56,7 @@ export class EngineWorkerClient {
       formFields: () => this.#call("formFields", docId, null),
       annotations: (page) => this.#call("annotations", docId, { page }),
       save: (opts) => this.#call("save", docId, { options: opts }),
+      saveToTarget: (opts) => this.#call("saveToTarget", docId, { options: opts }),
       extractPages: (pages, opts) => this.#call("extractPages", docId, { pages, options: opts }),
       reorderPages: (order, opts) => this.#call("extractPages", docId, { pages: order, options: opts }),
       deletePages: (pages, opts) => this.#call("deletePages", docId, { pages, options: opts }),

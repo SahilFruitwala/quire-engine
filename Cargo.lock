@@ -522,6 +522,7 @@ dependencies = [
  "skrifa 0.50.0",
  "subsetter",
  "wasm-bindgen",
+ "zune-jpeg",
 ]
 
 [[package]]

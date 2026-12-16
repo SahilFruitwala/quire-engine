@@ -60,6 +60,7 @@ globalThis.Worker = ShimWorker;
 
 const { EngineWorkerClient } = await import("../pkg/worker-client.js");
 const { QuireEngineError } = await import("../pkg/index.js");
+const { containsText, photoPdf } = await import("./image-pdf.mjs");
 
 const DEJAVU = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 const UNICODE_SAMPLE = "Héllo Привет Ωμέγα";
@@ -166,6 +167,32 @@ describe("EngineWorkerClient + worker.js RPC E2E", () => {
       const freetext = await client.open(freetextBytes);
       assert.equal((await freetext.annotations(0))[0].contents, UNICODE_SAMPLE);
       await Promise.all([stamped.free(), freetext.free()]);
+    } finally {
+      client.terminate();
+    }
+  });
+
+  it("runs save({ images }) and saveToTarget via Worker RPC and transfers the bytes", async () => {
+    const client = new EngineWorkerClient();
+    try {
+      const doc = await client.open(photoPdf(800, 144));
+      const lossless = await doc.save({ compress: true });
+      const lossy = await doc.save({ compress: true, images: { quality: 70, maxDpi: 100 } });
+      assert.ok(lossy instanceof Uint8Array && lossy.length * 3 < lossless.length);
+      assert.ok(containsText(lossy, "/DCTDecode"));
+
+      const fit = await doc.saveToTarget({ target: Math.floor(lossless.length / 4) });
+      assert.equal(fit.fits, true);
+      assert.ok(fit.step >= 1 && fit.bytes instanceof Uint8Array);
+      assert.ok(fit.bytes.length <= lossless.length / 4);
+
+      const none = await doc.saveToTarget({ target: 50 });
+      assert.deepEqual([none.fits, none.step >= 1], [false, true]);
+
+      const lossy2 = await client.open(fit.bytes);
+      assert.equal(lossy2.pageCount, 1);
+      assert.equal((await lossy2.render(0, 72)).width, 400);
+      await Promise.all([doc.free(), lossy2.free()]);
     } finally {
       client.terminate();
     }
