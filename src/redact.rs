@@ -1,13 +1,25 @@
-//! True content-stripping PDF redaction: physically removes text glyphs intersecting
-//! redaction rectangles from page content streams and paints opaque redaction boxes.
+//! True content-stripping PDF redaction: physically removes text glyphs, raster image samples
+//! and vector paths intersecting redaction rectangles (page content streams and Form XObjects)
+//! and paints opaque redaction boxes.
+//!
+//! * Text: glyph-level rewrite of `Tj`/`TJ`/`'`/`"` driven by a probe interpretation.
+//! * Images (`redact_image`): each hit image XObject / inline image is decoded, the covered
+//!   samples (and soft mask) are blanked, and the result is stored as a new Flate image; the
+//!   page-local resource entry is repointed so other pages sharing the original are untouched.
+//!   Undecodable images are dropped from the page instead.
+//! * Vectors (`redact_vector`): a painted path that intersects a rect is removed whole (fill-only
+//!   single rectangles are cut into the remaining fragments; near-page-sized background fills are
+//!   kept). Clipping paths and `q`/`Q` balance are preserved.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::io::Write as IoWrite;
 
 use hayro::hayro_interpret::font::{Glyph, GlyphRun};
 use hayro::hayro_interpret::hayro_syntax::content::{Instruction, UntypedIter};
-use hayro::hayro_interpret::hayro_syntax::object::{Dict, Name, Object, Stream};
+use hayro::hayro_interpret::hayro_syntax::object::{
+    Array, Dict, Name, Object, ObjectIdentifier, Stream,
+};
 use hayro::hayro_interpret::hayro_syntax::page::{Page, Resources};
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{
@@ -20,7 +32,13 @@ use crate::forms::pdf_rect_to_upright;
 use crate::ops::{
     SaveOptions, finalize_single_doc, graft_page, read_metadata, upright_rect_to_pdf_box,
 };
+use crate::redact_image::{ImageEnv, image_hits_rects, redact_image_object};
+use crate::redact_vector::{
+    GsTracker, PendingPath, affine_from, is_page_background, is_path_construction, paint_kind,
+};
 use crate::writer::{PdfBuilder, PdfObj};
+use hayro::hayro_syntax::xref::XRef;
+
 use crate::{Document, EngineError};
 
 /// Redact rectangular regions (`[x, y, w, h]` in upright page points) on one or more pages.
@@ -28,11 +46,16 @@ use crate::{Document, EngineError};
 /// Text-showing operations whose glyphs intersect any redaction box are stripped from the page
 /// content stream (preserving non-redacted glyphs, vectors, and images), and opaque filled
 /// rectangles in `color` (`[r, g, b]` in `0..=1`) are painted over each redacted region.
+///
+/// With [`RedactOptions::images`] the samples of raster images under a rect are blanked (or the
+/// draw is dropped if the image cannot be decoded); with [`RedactOptions::vectors`] painted paths
+/// and shadings intersecting a rect are removed.
 pub fn redact_pages(
     doc: &Document,
     redactions: &[(usize, Vec<[f32; 4]>)],
     color: [f32; 3],
     opts: SaveOptions,
+    ropts: RedactOptions,
 ) -> Result<Vec<u8>, EngineError> {
     let pdf = doc.pdf();
     let pages = pdf.pages();
@@ -78,7 +101,7 @@ pub fn redact_pages(
             && !rects.is_empty()
         {
             let cleaned_stream =
-                rewrite_redacted_content(&mut builder, pid, page, rects, color, &mut id_map);
+                rewrite_redacted_content(&mut builder, pid, page, rects, color, ropts, &mut id_map);
             let stream_id = builder.add_flate_stream(Vec::new(), &cleaned_stream);
             if let Some(pobj) = builder.get_mut(pid) {
                 pobj.dict_set(b"Contents", PdfObj::Ref(stream_id));
@@ -262,13 +285,189 @@ impl<'a> Device<'a> for RedactProbe<'_> {
     }
 }
 
+/// Which redaction passes run besides the always-on text stripping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RedactOptions {
+    /// Blank the covered samples of raster images (or drop the draw if undecodable).
+    pub images: bool,
+    /// Drop painted vector paths / shadings that intersect a redaction rect.
+    pub vectors: bool,
+}
+
+impl Default for RedactOptions {
+    fn default() -> Self {
+        Self {
+            images: true,
+            vectors: true,
+        }
+    }
+}
+
+type IdMap = HashMap<ObjectIdentifier, u32>;
+/// `/XObject` entries to set plus names to delete.
+type XObjectEdits = (Vec<(Vec<u8>, PdfObj)>, Vec<Vec<u8>>);
+
+/// Shared state for one page rewrite.
+struct RewriteCx<'r> {
+    builder: &'r mut PdfBuilder,
+    xref: &'r XRef,
+    rects: &'r [Rect],
+    opts: RedactOptions,
+    color: [f32; 3],
+    /// Page bounds in upright space (for background detection).
+    page_bounds: Rect,
+    runs: &'r [Vec<GlyphHit>],
+    run_idx: usize,
+    id_map: &'r mut IdMap,
+    /// Image XObjects hit by a redaction rect -> every transform they are drawn with.
+    image_draws: BTreeMap<ObjectIdentifier, Vec<Affine>>,
+    /// Memoised outcome per hit image: `Some(new object id)` or `None` to drop the draw.
+    image_plan: BTreeMap<ObjectIdentifier, Option<u32>>,
+}
+
+/// Pending edits to one `/Resources /XObject` dictionary.
+#[derive(Default)]
+struct XScope {
+    set: Vec<(Vec<u8>, PdfObj)>,
+    remove: HashSet<Vec<u8>>,
+    /// Names whose `Do` was replaced by a rewritten copy.
+    replaced: HashSet<Vec<u8>>,
+    /// Names still drawn verbatim.
+    kept: HashSet<Vec<u8>>,
+}
+
+impl XScope {
+    fn set(&mut self, name: Vec<u8>, obj: PdfObj) {
+        self.set.retain(|(k, _)| *k != name);
+        self.set.push((name, obj));
+    }
+
+    /// Entries to add and names to delete. Originals that were only ever drawn through a
+    /// rewritten copy are deleted so the unredacted object is not left reachable.
+    fn finish(self) -> XObjectEdits {
+        let mut remove: Vec<Vec<u8>> = self.remove.into_iter().collect();
+        remove.extend(self.replaced.difference(&self.kept).cloned());
+        remove.sort();
+        remove.dedup();
+        (self.set, remove)
+    }
+}
+
+fn apply_xobject_edits(
+    builder: &PdfBuilder,
+    resources: PdfObj,
+    set: Vec<(Vec<u8>, PdfObj)>,
+    remove: &[Vec<u8>],
+) -> PdfObj {
+    let mut res = match resources {
+        PdfObj::Dict(d) => PdfObj::Dict(d),
+        _ => PdfObj::Dict(Vec::new()),
+    };
+    let mut xobjs = res
+        .dict_get(b"XObject")
+        .and_then(|x| builder.resolve(x))
+        .cloned()
+        .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
+    for name in remove {
+        xobjs.dict_remove(name);
+    }
+    for (k, v) in set {
+        xobjs.dict_set(&k, v);
+    }
+    res.dict_set(b"XObject", xobjs);
+    res
+}
+
+fn numeric_operands(instr: &Instruction<'_, '_>) -> Vec<f64> {
+    instr
+        .operands()
+        .filter_map(|o| match o {
+            Object::Number(n) => Some(n.as_f64()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn first_name_operand(instr: &Instruction<'_, '_>) -> Option<Vec<u8>> {
+    instr.operands().next().and_then(|o| match o {
+        Object::Name(n) => Some(n.as_ref().to_vec()),
+        _ => None,
+    })
+}
+
+fn form_matrix(form: &Stream<'_>) -> Affine {
+    form.dict()
+        .get::<Array<'_>>(b"Matrix")
+        .and_then(|a| affine_from(&a.iter::<f64>().collect::<Vec<_>>()))
+        .unwrap_or(Affine::IDENTITY)
+}
+
+/// Pass 1: record the draw transforms of every image XObject that touches a redaction rect.
+fn collect_image_draws<'a>(
+    mut ops: UntypedIter<'a>,
+    resources: &Resources<'a>,
+    gs: &mut GsTracker,
+    rects: &[Rect],
+    draws: &mut BTreeMap<ObjectIdentifier, Vec<Affine>>,
+    depth: usize,
+) {
+    while let Some(instr) = ops.next() {
+        match instr.operator.as_ref() {
+            b"q" => gs.save(),
+            b"Q" => gs.restore(),
+            b"cm" => {
+                if let Some(m) = affine_from(&numeric_operands(&instr)) {
+                    gs.concat(m);
+                }
+            }
+            b"Do" => {
+                let Some(name) = first_name_operand(&instr) else {
+                    continue;
+                };
+                let Some(xs) = resources.x_objects.get::<Stream<'a>>(&name) else {
+                    continue;
+                };
+                match xs.dict().get::<Name<'_>>(b"Subtype").as_deref() {
+                    Some(b"Image") => {
+                        if image_hits_rects(gs.ctm(), rects) {
+                            draws.entry(xs.obj_id()).or_default().push(gs.ctm());
+                        }
+                    }
+                    Some(b"Form") if depth < 16 => {
+                        let Ok(decoded) = xs.decoded() else {
+                            continue;
+                        };
+                        let child_resources = xs
+                            .dict()
+                            .get::<Dict<'a>>(b"Resources")
+                            .map(Resources::new)
+                            .unwrap_or_else(|| resources.clone());
+                        let mut child_gs = GsTracker::new(gs.ctm() * form_matrix(&xs));
+                        collect_image_draws(
+                            UntypedIter::new(&decoded),
+                            &child_resources,
+                            &mut child_gs,
+                            rects,
+                            draws,
+                            depth + 1,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn rewrite_redacted_content<'a>(
     builder: &mut PdfBuilder,
     page_id: u32,
     page: &'a Page<'a>,
     rects: &[Rect],
     color: [f32; 3],
-    id_map: &mut HashMap<hayro::hayro_syntax::object::ObjectIdentifier, u32>,
+    ropts: RedactOptions,
+    id_map: &mut IdMap,
 ) -> Vec<u8> {
     let (width, height) = page.render_dimensions();
     let target = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
@@ -283,28 +482,60 @@ fn rewrite_redacted_content<'a>(
     };
     interpret_page(page, &mut state, &mut probe);
 
+    let mut image_draws = BTreeMap::new();
+    if ropts.images {
+        collect_image_draws(
+            page.operations(),
+            page.resources(),
+            &mut GsTracker::new(transform),
+            rects,
+            &mut image_draws,
+            0,
+        );
+    }
+
     // Isolate original content in q ... Q so any leftover CTM/clip does not affect the overlay.
     let mut out = Vec::with_capacity(4096);
     out.extend_from_slice(b"q\n");
-    let mut run_idx = 0usize;
-    let mut updated_xobjs: Vec<(Vec<u8>, PdfObj)> = Vec::new();
-
-    rewrite_ops_stream(
-        builder,
-        page.xref(),
-        page.operations(),
-        page.resources(),
-        &probe.runs,
-        &mut run_idx,
-        id_map,
-        &mut updated_xobjs,
-        &mut out,
-        0,
-    );
+    let mut scope = XScope::default();
+    {
+        let mut cx = RewriteCx {
+            builder: &mut *builder,
+            xref: page.xref(),
+            rects,
+            opts: ropts,
+            color,
+            page_bounds: target,
+            runs: &probe.runs,
+            run_idx: 0,
+            id_map: &mut *id_map,
+            image_draws,
+            image_plan: BTreeMap::new(),
+        };
+        rewrite_ops_stream(
+            &mut cx,
+            page.operations(),
+            page.resources(),
+            &mut GsTracker::new(transform),
+            &mut scope,
+            &mut out,
+            0,
+        );
+    }
     out.extend_from_slice(b"\nQ\n");
 
-    if !updated_xobjs.is_empty() {
-        crate::forms::add_page_xobjects(builder, page_id, updated_xobjs);
+    let (set, remove) = scope.finish();
+    if !set.is_empty() || !remove.is_empty() {
+        let res_obj = builder
+            .get(page_id)
+            .and_then(|p| p.dict_get(b"Resources"))
+            .and_then(|r| builder.resolve(r))
+            .cloned()
+            .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
+        let res = apply_xobject_edits(builder, res_obj, set, &remove);
+        if let Some(pobj) = builder.get_mut(page_id) {
+            pobj.dict_set(b"Resources", res);
+        }
     }
 
     // Paint opaque redaction rectangles over the stripped regions.
@@ -341,102 +572,307 @@ fn rewrite_redacted_content<'a>(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Outcome of the image pass for one `Do`.
+enum ImageAction {
+    Keep,
+    Replace(u32),
+    Drop,
+}
+
+fn image_action(cx: &mut RewriteCx<'_>, xs: &Stream<'_>, resources: &Resources<'_>) -> ImageAction {
+    let key = xs.obj_id();
+    let Some(draws) = cx.image_draws.get(&key) else {
+        return ImageAction::Keep;
+    };
+    let plan = match cx.image_plan.get(&key) {
+        Some(p) => *p,
+        None => {
+            let mut env = ImageEnv {
+                builder: &mut *cx.builder,
+                xref: cx.xref,
+                id_map: &mut *cx.id_map,
+                resources,
+            };
+            let p = redact_image_object(&mut env, xs, false, draws, cx.rects, cx.color);
+            cx.image_plan.insert(key, p);
+            p
+        }
+    };
+    plan.map_or(ImageAction::Drop, ImageAction::Replace)
+}
+
+/// Resolve a buffered path at its painting / clipping operator. Returns `true` if it was dropped.
+fn resolve_path(
+    cx: &RewriteCx<'_>,
+    path: &mut PendingPath,
+    op: &[u8],
+    gs: &mut GsTracker,
+    out: &mut Vec<u8>,
+) -> bool {
+    let bbox = path.bbox();
+    let mut dropped = false;
+    let mut hit_rects = Vec::new();
+    if let Some((fill, stroke, close)) = paint_kind(op) {
+        let hw = stroke.then(|| gs.stroke_half_width());
+        hit_rects = path.hit_rects(cx.rects, fill, hw, close);
+        dropped = !hit_rects.is_empty()
+            && !(fill && path.only_rects() && is_page_background(bbox, cx.page_bounds, &hit_rects));
+    }
+    // A fill-only rectangle is re-emitted minus the covered area instead of vanishing.
+    if dropped
+        && path.clip.is_none()
+        && let Some((true, false, _)) = paint_kind(op)
+        && let Some(frags) = path.rect_fragments_outside(gs.ctm(), &hit_rects)
+    {
+        for [x, y, w, h] in frags {
+            let _ = writeln!(out, "{x:.4} {y:.4} {w:.4} {h:.4} re\n{}", op_str(op));
+        }
+        path.clear();
+        return true;
+    }
+    // A dropped path that also clips keeps its construction + clip, but paints nothing.
+    if !dropped || path.clip.is_some() {
+        out.extend_from_slice(&path.raw);
+        match path.clip {
+            Some(true) => out.extend_from_slice(b"W*\n"),
+            Some(false) => out.extend_from_slice(b"W\n"),
+            None => {}
+        }
+        if dropped {
+            out.extend_from_slice(b"n\n");
+        } else {
+            out.extend_from_slice(op);
+            out.push(b'\n');
+        }
+    }
+    if path.clip.is_some() {
+        gs.intersect_clip(bbox);
+    }
+    path.clear();
+    dropped
+}
+
+fn op_str(op: &[u8]) -> &str {
+    std::str::from_utf8(op).unwrap_or("f")
+}
+
+/// Emit a buffered path verbatim (used when an unexpected operator interrupts construction).
+fn flush_path(path: &mut PendingPath, gs: &mut GsTracker, out: &mut Vec<u8>) {
+    let bbox = path.bbox();
+    out.extend_from_slice(&path.raw);
+    match path.clip {
+        Some(true) => out.extend_from_slice(b"W*\n"),
+        Some(false) => out.extend_from_slice(b"W\n"),
+        None => {}
+    }
+    if path.clip.is_some() {
+        gs.intersect_clip(bbox);
+    }
+    path.clear();
+}
+
+fn write_inline_image(stream: &Stream<'_>, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"BI\n");
+    let dict = stream.dict();
+    for key in dict.keys() {
+        let kb: &[u8] = key.as_ref();
+        if let Some(val) = dict.get::<Object<'_>>(kb) {
+            write_syntax_object(&Object::Name(key.clone()), out);
+            out.push(b' ');
+            write_syntax_object(&val, out);
+            out.push(b'\n');
+        }
+    }
+    out.extend_from_slice(b"ID\n");
+    out.extend_from_slice(&stream.raw_data());
+    out.extend_from_slice(b"\nEI\n");
+}
+
 fn rewrite_ops_stream<'a>(
-    builder: &mut PdfBuilder,
-    xref: &'a hayro::hayro_syntax::xref::XRef,
+    cx: &mut RewriteCx<'_>,
     mut ops: UntypedIter<'a>,
     resources: &Resources<'a>,
-    runs: &[Vec<GlyphHit>],
-    run_idx: &mut usize,
-    id_map: &mut HashMap<hayro::hayro_syntax::object::ObjectIdentifier, u32>,
-    updated_xobjs: &mut Vec<(Vec<u8>, PdfObj)>,
+    gs: &mut GsTracker,
+    scope: &mut XScope,
     out: &mut Vec<u8>,
     depth: usize,
 ) -> bool {
     let mut changed = false;
+    let mut path = PendingPath::default();
     while let Some(instr) = ops.next() {
         let op = instr.operator.as_ref();
 
-        // Descend into Form XObjects in pre-order to stay in sync with `interpret_page` and
-        // redact text living inside Form XObjects too.
-        if op == b"Do" && depth < 16 {
-            let xobj_name = instr.operands().next().and_then(|o| match o {
-                Object::Name(n) => Some(n.as_ref().to_vec()),
-                _ => None,
-            });
-            if let Some(name_bytes) = xobj_name
-                && let Some(form_stream) = resources.x_objects.get::<Stream<'a>>(&name_bytes)
-                && form_stream.dict().get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Form")
-                && let Ok(decoded) = form_stream.decoded()
-            {
-                let child_resources = form_stream
-                    .dict()
-                    .get::<Dict<'a>>(b"Resources")
-                    .map(Resources::new)
-                    .unwrap_or_else(|| resources.clone());
-                let mut form_out = Vec::with_capacity(decoded.len());
-                let mut child_xobjs = Vec::new();
-                let child_ops = UntypedIter::new(&decoded);
-                let form_changed = rewrite_ops_stream(
-                    builder,
-                    xref,
-                    child_ops,
-                    &child_resources,
-                    runs,
-                    run_idx,
-                    id_map,
-                    &mut child_xobjs,
-                    &mut form_out,
-                    depth + 1,
-                );
-                if form_changed || !child_xobjs.is_empty() {
-                    let mut form_dict =
-                        match builder.import_dict(xref, form_stream.dict(), id_map, false) {
-                            PdfObj::Dict(d) => d,
-                            _ => Vec::new(),
-                        };
-                    form_dict.retain(|(k, _)| {
-                        !matches!(k.as_slice(), b"Length" | b"Filter" | b"DecodeParms")
-                    });
-                    if !child_xobjs.is_empty() {
-                        let mut form_obj = PdfObj::Dict(form_dict);
-                        let mut res = form_obj
-                            .dict_get(b"Resources")
-                            .and_then(|r| builder.resolve(r))
-                            .cloned()
-                            .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
-                        let mut xobjs = res
-                            .dict_get(b"XObject")
-                            .and_then(|x| builder.resolve(x))
-                            .cloned()
-                            .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
-                        for (k, v) in child_xobjs {
-                            xobjs.dict_set(&k, v);
-                        }
-                        res.dict_set(b"XObject", xobjs);
-                        form_obj.dict_set(b"Resources", res);
-                        form_dict = match form_obj {
-                            PdfObj::Dict(d) => d,
-                            _ => Vec::new(),
-                        };
-                    }
-                    let new_form_id = builder.add_flate_stream(form_dict, &form_out);
-                    let unique_name = format!("QRedF{new_form_id}").into_bytes();
-                    updated_xobjs.push((unique_name.clone(), PdfObj::Ref(new_form_id)));
-                    out.push(b'/');
-                    out.extend_from_slice(&unique_name);
-                    out.extend_from_slice(b" Do\n");
+        if cx.opts.vectors {
+            if is_path_construction(op) {
+                path.push(op, &numeric_operands(&instr), gs.ctm());
+                write_instruction(&instr, &mut path.raw);
+                continue;
+            }
+            if !path.is_empty() {
+                if matches!(op, b"W" | b"W*") {
+                    path.clip = Some(op == b"W*");
+                    continue;
+                }
+                if op == b"n" || paint_kind(op).is_some() {
+                    changed |= resolve_path(cx, &mut path, op, gs, out);
+                    continue;
+                }
+                flush_path(&mut path, gs, out);
+            }
+            if op == b"sh" {
+                let region = gs
+                    .clip()
+                    .map_or(cx.page_bounds, |c| c.intersect(cx.page_bounds));
+                let hit: Vec<Rect> = cx
+                    .rects
+                    .iter()
+                    .copied()
+                    .filter(|r| rects_overlap(region, *r))
+                    .collect();
+                if !hit.is_empty() && !is_page_background(region, cx.page_bounds, &hit) {
                     changed = true;
                     continue;
                 }
             }
         }
 
+        match op {
+            b"q" => gs.save(),
+            b"Q" => gs.restore(),
+            b"cm" => {
+                if let Some(m) = affine_from(&numeric_operands(&instr)) {
+                    gs.concat(m);
+                }
+            }
+            b"w" => {
+                if let Some(&w) = numeric_operands(&instr).first() {
+                    gs.set_line_width(w);
+                }
+            }
+            _ => {}
+        }
+
+        if op == b"BI"
+            && let Some(img) = instr.operands().find_map(|o| match o {
+                Object::Stream(s) => Some(s.clone()),
+                _ => None,
+            })
+        {
+            if cx.opts.images && image_hits_rects(gs.ctm(), cx.rects) {
+                changed = true;
+                let mut env = ImageEnv {
+                    builder: &mut *cx.builder,
+                    xref: cx.xref,
+                    id_map: &mut *cx.id_map,
+                    resources,
+                };
+                if let Some(id) =
+                    redact_image_object(&mut env, &img, true, &[gs.ctm()], cx.rects, cx.color)
+                {
+                    let name = format!("QRedI{id}").into_bytes();
+                    out.push(b'/');
+                    out.extend_from_slice(&name);
+                    out.extend_from_slice(b" Do\n");
+                    scope.set(name, PdfObj::Ref(id));
+                }
+            } else {
+                write_inline_image(&img, out);
+            }
+            continue;
+        }
+
+        if op == b"Do"
+            && let Some(name_bytes) = first_name_operand(&instr)
+            && let Some(xs) = resources.x_objects.get::<Stream<'a>>(&name_bytes)
+        {
+            let subtype = xs.dict().get::<Name<'_>>(b"Subtype");
+            if subtype.as_deref() == Some(b"Image") && cx.opts.images {
+                match image_action(cx, &xs, resources) {
+                    ImageAction::Keep => {
+                        scope.kept.insert(name_bytes);
+                    }
+                    ImageAction::Replace(id) => {
+                        scope.set(name_bytes, PdfObj::Ref(id));
+                        write_instruction(&instr, out);
+                        changed = true;
+                        continue;
+                    }
+                    ImageAction::Drop => {
+                        scope.remove.insert(name_bytes);
+                        changed = true;
+                        continue;
+                    }
+                }
+            } else if subtype.as_deref() == Some(b"Form")
+                && depth < 16
+                && let Ok(decoded) = xs.decoded()
+            {
+                // Descend into Form XObjects in pre-order to stay in sync with `interpret_page`
+                // and redact text, images and vectors living inside them too.
+                let own_resources = xs.dict().get::<Dict<'a>>(b"Resources");
+                let child_resources = own_resources
+                    .clone()
+                    .map(Resources::new)
+                    .unwrap_or_else(|| resources.clone());
+                let mut child_gs = GsTracker::new(gs.ctm() * form_matrix(&xs));
+                let mut own_scope = XScope::default();
+                let mut form_out = Vec::with_capacity(decoded.len());
+                let form_changed = rewrite_ops_stream(
+                    cx,
+                    UntypedIter::new(&decoded),
+                    &child_resources,
+                    &mut child_gs,
+                    // A form without /Resources draws through the parent's resources.
+                    if own_resources.is_some() {
+                        &mut own_scope
+                    } else {
+                        &mut *scope
+                    },
+                    &mut form_out,
+                    depth + 1,
+                );
+                let (set, remove) = own_scope.finish();
+                if form_changed || !set.is_empty() || !remove.is_empty() {
+                    let mut form_dict =
+                        match cx.builder.import_dict(cx.xref, xs.dict(), cx.id_map, false) {
+                            PdfObj::Dict(d) => d,
+                            _ => Vec::new(),
+                        };
+                    form_dict.retain(|(k, _)| {
+                        !matches!(k.as_slice(), b"Length" | b"Filter" | b"DecodeParms")
+                    });
+                    if !set.is_empty() || !remove.is_empty() {
+                        let mut form_obj = PdfObj::Dict(form_dict);
+                        let res = form_obj
+                            .dict_get(b"Resources")
+                            .and_then(|r| cx.builder.resolve(r))
+                            .cloned()
+                            .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
+                        let res = apply_xobject_edits(cx.builder, res, set, &remove);
+                        form_obj.dict_set(b"Resources", res);
+                        form_dict = match form_obj {
+                            PdfObj::Dict(d) => d,
+                            _ => Vec::new(),
+                        };
+                    }
+                    let new_form_id = cx.builder.add_flate_stream(form_dict, &form_out);
+                    let unique_name = format!("QRedF{new_form_id}").into_bytes();
+                    out.push(b'/');
+                    out.extend_from_slice(&unique_name);
+                    out.extend_from_slice(b" Do\n");
+                    scope.set(unique_name, PdfObj::Ref(new_form_id));
+                    scope.replaced.insert(name_bytes);
+                    changed = true;
+                    continue;
+                }
+                scope.kept.insert(name_bytes);
+            }
+        }
+
         let is_text_show = matches!(op, b"Tj" | b"TJ" | b"'" | b"\"");
         if is_text_show && instruction_has_text_bytes(&instr, op) {
-            let hits = runs.get(*run_idx).map(Vec::as_slice).unwrap_or(&[]);
-            *run_idx += 1;
+            let hits = cx.runs.get(cx.run_idx).map(Vec::as_slice).unwrap_or(&[]);
+            cx.run_idx += 1;
             let any_hit = hits.iter().any(|g| g.hit);
             if any_hit {
                 changed = true;
@@ -464,6 +900,9 @@ fn rewrite_ops_stream<'a>(
             }
         }
         write_instruction(&instr, out);
+    }
+    if !path.is_empty() {
+        flush_path(&mut path, gs, out);
     }
     changed
 }

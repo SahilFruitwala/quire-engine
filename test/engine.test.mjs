@@ -174,6 +174,76 @@ describe("quire-engine WASM E2E", () => {
     }
   });
 
+  it("redacts images and vector paths under the box, with opt-out flags", () => {
+    // Blue vector triangle (PDF 20,100 / 220,100 / 120,200) + 4x4 green ASCIIHex image at PDF (250,100) size 100x100.
+    const hexPixels = "11EE22".repeat(16);
+    const content =
+      "0 0 1 rg 20 100 m 220 100 l 120 200 l h f\nq 100 0 0 100 250 100 cm /Im0 Do Q\n";
+    const imageBody = `<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length ${hexPixels.length + 1} >>\nstream\n${hexPixels}>\nendstream`;
+    const objects = [
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>",
+      imageBody,
+      `<< /Length ${content.length} >>\nstream\n${content}endstream`,
+    ];
+    let pdf = "%PDF-1.4\n";
+    const offsets = objects.map((body, i) => {
+      const off = pdf.length;
+      pdf += `${i + 1} 0 obj\n${body}\nendobj\n`;
+      return off;
+    });
+    const xref = pdf.length;
+    pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+    for (const off of offsets) pdf += `${String(off).padStart(10, "0")} 00000 n \n`;
+    pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+    const bytes = new TextEncoder().encode(pdf);
+
+    // Upright box x 90..110, y 120..140 covers vector pixels only; second box covers the image.
+    const rects = [
+      [90, 120, 20, 20],
+      [280, 120, 20, 20],
+    ];
+    const pixel = (rendered, x, y) => {
+      const i = (y * rendered.width + x) * 4;
+      return [rendered.data[i], rendered.data[i + 1], rendered.data[i + 2]];
+    };
+    const run = (options) => {
+      const doc = open(bytes);
+      try {
+        const out = doc.redact([{ page: 0, rects }], { color: [1, 0, 0], ...options });
+        const re = open(out);
+        try {
+          return {
+            raw: new TextDecoder("latin1").decode(out),
+            rendered: re.render(0, 72),
+          };
+        } finally {
+          re.free();
+        }
+      } finally {
+        doc.free();
+      }
+    };
+
+    const full = run({});
+    assert.ok(!full.raw.includes("11EE22"), "image samples under the box must be rewritten");
+    // The triangle (non-rect path) is removed entirely, even where it lies outside the box; the green image
+    // outside its box stays visible.
+    assert.deepEqual(pixel(full.rendered, 120, 190), [255, 255, 255]);
+    assert.deepEqual(pixel(full.rendered, 100, 130), [255, 0, 0]);
+    assert.deepEqual(pixel(full.rendered, 330, 180), [0x11, 0xee, 0x22]);
+    assert.deepEqual(pixel(full.rendered, 290, 130), [255, 0, 0]);
+
+    const off = run({ images: false, vectors: false });
+    assert.ok(off.raw.includes("11EE22"), "images:false keeps the original image bytes");
+    assert.deepEqual(pixel(off.rendered, 120, 190), [0, 0, 255]);
+
+    const imagesOnly = run({ vectors: false });
+    assert.ok(!imagesOnly.raw.includes("11EE22"));
+    assert.deepEqual(pixel(imagesOnly.rendered, 120, 190), [0, 0, 255]);
+  });
+
   it("surfaces typed QuireEngineError codes", () => {
     assert.throws(
       () => open(new Uint8Array([1, 2, 3, 4])),

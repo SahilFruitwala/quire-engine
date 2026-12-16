@@ -1075,3 +1075,526 @@ fn unicode_form_fill_with_embedded_font() {
     let long_doc = Document::open(bytes, None).expect("reopen long");
     assert!(!long_doc.search("Привет", true).expect("search").is_empty());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Image + vector redaction
+// ---------------------------------------------------------------------------------------------
+
+mod media_redaction {
+    use std::io::Write as _;
+    use std::sync::Arc;
+
+    use hayro::hayro_syntax::Pdf;
+    use hayro::hayro_syntax::object::{Object, Stream};
+    use quire_engine::{Document, RedactOptions, SaveOptions};
+
+    use super::build_pdf_from_objects;
+
+    const IMG: usize = 40;
+    /// Image is drawn at PDF (50,50) with size 100x100 -> upright page box x 50..150, y 150..250.
+    /// Each sample is 2.5pt wide. The rect below hits columns 8..=20 and rows 8..=24.
+    const REDACT_RECT: [f32; 4] = [71.0, 171.0, 30.0, 40.0];
+    const FILL: [u8; 3] = [255, 0, 0];
+
+    fn sample(x: usize, y: usize) -> [u8; 3] {
+        [(x * 6) as u8, (y * 6) as u8, 100]
+    }
+
+    fn rgb_samples() -> Vec<u8> {
+        let mut v = Vec::with_capacity(IMG * IMG * 3);
+        for y in 0..IMG {
+            for x in 0..IMG {
+                v.extend_from_slice(&sample(x, y));
+            }
+        }
+        v
+    }
+
+    fn flate(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).expect("flate");
+        e.finish().expect("flate finish")
+    }
+
+    fn stream_obj(dict: &str, data: &[u8]) -> Vec<u8> {
+        let mut v = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+        v.extend_from_slice(data);
+        v.extend_from_slice(b"\nendstream");
+        v
+    }
+
+    const PAGE0_CONTENT: &[u8] = b"q 100 0 0 100 50 50 cm /Im0 Do Q\n\
+0 0 1 rg 80 100 40 20 re f\n\
+0 110 m 400 110 l S\n\
+1 0 0 rg 300 250 50 30 re f\n\
+10 10 m 390 10 l S\n";
+
+    /// Two pages sharing one image object (via a shared /Resources object); page 0 also has vectors.
+    fn two_page_pdf(image_obj: Vec<u8>, page0: &[u8], page1: &[u8]) -> Vec<u8> {
+        build_pdf_from_objects(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources 8 0 R /Contents 6 0 R >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources 8 0 R /Contents 7 0 R >>".to_vec(),
+                image_obj,
+                stream_obj("", page0),
+                stream_obj("", page1),
+                b"<< /XObject << /Im0 5 0 R >> >>".to_vec(),
+            ],
+            1,
+        )
+    }
+
+    /// One page (image as object 5, resources inline) so nothing else can keep the original alive.
+    fn one_page_pdf(image_obj: Vec<u8>, content: &[u8]) -> Vec<u8> {
+        build_pdf_from_objects(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 6 0 R >>".to_vec(),
+                b"<< >>".to_vec(),
+                image_obj,
+                stream_obj("", content),
+            ],
+            1,
+        )
+    }
+
+    fn flate_rgb_image() -> Vec<u8> {
+        stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {IMG} /Height {IMG} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode"
+            ),
+            &flate(&rgb_samples()),
+        )
+    }
+
+    fn open(bytes: &[u8]) -> Pdf {
+        Pdf::new(Arc::new(bytes.to_vec())).expect("parse pdf")
+    }
+
+    /// `(operator, numeric operands)` list of a page's content stream.
+    fn page_ops(pdf: &Pdf, page: usize) -> Vec<(String, Vec<f64>)> {
+        let mut it = pdf.pages()[page].operations();
+        let mut out = Vec::new();
+        while let Some(instr) = it.next() {
+            let nums = instr
+                .operands()
+                .filter_map(|o| match o {
+                    Object::Number(n) => Some(n.as_f64()),
+                    _ => None,
+                })
+                .collect();
+            out.push((
+                String::from_utf8_lossy(instr.operator.as_ref()).into_owned(),
+                nums,
+            ));
+        }
+        out
+    }
+
+    /// All image XObjects reachable from a page's resources: `(name, object id, w, h, decoded)`.
+    fn page_images(pdf: &Pdf, page: usize) -> Vec<(String, (u32, i32), Vec<u8>)> {
+        let res = pdf.pages()[page].resources().clone();
+        res.x_objects
+            .keys()
+            .filter_map(|k| {
+                let name = String::from_utf8_lossy(k.as_ref()).into_owned();
+                let s = res.x_objects.get::<Stream<'_>>(k.as_ref())?;
+                let id = s.obj_id();
+                Some((
+                    name,
+                    (id.obj_number, id.gen_number),
+                    s.decoded().ok()?.to_vec(),
+                ))
+            })
+            .collect()
+    }
+
+    fn has_op(ops: &[(String, Vec<f64>)], name: &str, first: &[f64]) -> bool {
+        ops.iter()
+            .any(|(o, n)| o == name && n.len() >= first.len() && n[..first.len()] == *first)
+    }
+
+    fn redact(doc: &Document, opts: RedactOptions) -> Vec<u8> {
+        doc.redact_with(
+            &[(0, vec![REDACT_RECT])],
+            [1.0, 0.0, 0.0],
+            SaveOptions::default(),
+            opts,
+        )
+        .expect("redact")
+    }
+
+    fn in_hit(x: usize, y: usize) -> bool {
+        (8..=20).contains(&x) && (8..=24).contains(&y)
+    }
+
+    #[test]
+    fn flate_image_and_vectors_are_removed_and_shared_image_survives() {
+        let doc = Document::open(
+            two_page_pdf(
+                flate_rgb_image(),
+                PAGE0_CONTENT,
+                b"q 100 0 0 100 50 50 cm /Im0 Do Q\n",
+            ),
+            None,
+        )
+        .expect("open");
+        let out = redact(&doc, RedactOptions::default());
+        let pdf = open(&out);
+
+        // (a) page 0 image: hit samples blanked, the rest untouched.
+        let imgs0 = page_images(&pdf, 0);
+        assert_eq!(
+            imgs0.len(),
+            1,
+            "unredacted original must not stay reachable"
+        );
+        let data = &imgs0[0].2;
+        assert_eq!(data.len(), IMG * IMG * 3);
+        for y in 0..IMG {
+            for x in 0..IMG {
+                let px = &data[(y * IMG + x) * 3..(y * IMG + x) * 3 + 3];
+                let want = if in_hit(x, y) { FILL } else { sample(x, y) };
+                assert_eq!(px, want, "sample ({x},{y})");
+            }
+        }
+
+        // (d) page 1 shares the original image and is unchanged.
+        let imgs1 = page_images(&pdf, 1);
+        assert_eq!(imgs1.len(), 1);
+        assert_eq!(imgs1[0].2, rgb_samples());
+        assert_ne!(
+            imgs0[0].1, imgs1[0].1,
+            "page 0 must use a fresh image object"
+        );
+
+        // (b) vector ops under the box are gone; the others are intact.
+        let ops = page_ops(&pdf, 0);
+        assert!(!has_op(&ops, "re", &[80.0, 100.0, 40.0, 20.0]));
+        assert!(!has_op(&ops, "m", &[0.0, 110.0]));
+        assert!(has_op(&ops, "re", &[300.0, 250.0, 50.0, 30.0]));
+        assert!(has_op(&ops, "m", &[10.0, 10.0]));
+        let balance = |ops: &[(String, Vec<f64>)]| {
+            let q = ops.iter().filter(|(o, _)| o == "q").count();
+            let big_q = ops.iter().filter(|(o, _)| o == "Q").count();
+            (q, big_q)
+        };
+        let (q, big_q) = balance(&ops);
+        assert_eq!(q, big_q, "q/Q must stay balanced");
+
+        // (c) rendering: the region shows the box colour.
+        let reopened = Document::open(out.clone(), None).expect("reopen");
+        let rendered = reopened.render(0, 72.0).expect("render");
+        let at = |x: u32, y: u32| {
+            let i = ((y * rendered.width + x) * 4) as usize;
+            [rendered.rgba[i], rendered.rgba[i + 1], rendered.rgba[i + 2]]
+        };
+        assert_eq!(at(85, 190), [255, 0, 0]);
+        assert_eq!(at(95, 175), [255, 0, 0]);
+        // Image area outside the box still shows image pixels (not the box colour).
+        assert_ne!(at(140, 240), [255, 0, 0]);
+        // The untouched red rect and line stay drawn: (325, 35) upright is inside `300 250 50 30`.
+        assert_eq!(at(325, 35), [255, 0, 0]);
+    }
+
+    #[test]
+    fn options_can_disable_image_and_vector_passes() {
+        let doc = Document::open(two_page_pdf(flate_rgb_image(), PAGE0_CONTENT, b"\n"), None)
+            .expect("open");
+        let out = redact(
+            &doc,
+            RedactOptions {
+                images: false,
+                vectors: false,
+            },
+        );
+        let pdf = open(&out);
+        assert_eq!(page_images(&pdf, 0)[0].2, rgb_samples());
+        let ops = page_ops(&pdf, 0);
+        assert!(has_op(&ops, "re", &[80.0, 100.0, 40.0, 20.0]));
+        assert!(has_op(&ops, "m", &[0.0, 110.0]));
+
+        let only_images = open(&redact(
+            &doc,
+            RedactOptions {
+                images: true,
+                vectors: false,
+            },
+        ));
+        assert_ne!(page_images(&only_images, 0)[0].2, rgb_samples());
+        assert!(has_op(&page_ops(&only_images, 0), "m", &[0.0, 110.0]));
+    }
+
+    #[test]
+    fn dct_image_is_decoded_and_blanked() {
+        let mut jpeg = Vec::new();
+        let enc = jpeg_encoder::Encoder::new(&mut jpeg, 100);
+        enc.encode(
+            &rgb_samples(),
+            IMG as u16,
+            IMG as u16,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .expect("jpeg encode");
+        let image = stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {IMG} /Height {IMG} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"
+            ),
+            &jpeg,
+        );
+        let doc = Document::open(one_page_pdf(image, PAGE0_CONTENT), None).expect("open");
+        let out = redact(&doc, RedactOptions::default());
+        let pdf = open(&out);
+        let imgs = page_images(&pdf, 0);
+        assert_eq!(imgs.len(), 1);
+        let data = &imgs[0].2;
+        assert_eq!(data.len(), IMG * IMG * 3);
+        for y in 0..IMG {
+            for x in 0..IMG {
+                let px = &data[(y * IMG + x) * 3..(y * IMG + x) * 3 + 3];
+                if in_hit(x, y) {
+                    assert_eq!(px, FILL, "blanked sample ({x},{y})");
+                } else {
+                    // Lossy source: outside samples only need to stay close to the original.
+                    let want = sample(x, y);
+                    for c in 0..3 {
+                        assert!(
+                            (i32::from(px[c]) - i32::from(want[c])).abs() < 40,
+                            "sample ({x},{y}) drifted: {px:?} vs {want:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // The compressed JPEG bytes must no longer be in the output.
+        assert!(!out.windows(8).any(|w| w == &jpeg[2..10]));
+    }
+
+    #[test]
+    fn undecodable_image_draw_is_dropped() {
+        let image = stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {IMG} /Height {IMG} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"
+            ),
+            b"definitely-not-a-jpeg-SECRETPAYLOAD",
+        );
+        let doc = Document::open(one_page_pdf(image, PAGE0_CONTENT), None).expect("open");
+        let out = redact(&doc, RedactOptions::default());
+        let pdf = open(&out);
+        assert!(
+            page_images(&pdf, 0).is_empty(),
+            "image draw must be removed"
+        );
+        assert!(!page_ops(&pdf, 0).iter().any(|(o, _)| o == "Do"));
+        assert!(!out.windows(13).any(|w| w == b"SECRETPAYLOAD"));
+        Document::open(out, None)
+            .expect("reopen")
+            .render(0, 72.0)
+            .expect("render");
+    }
+
+    #[test]
+    fn indexed_four_bit_image_and_soft_mask_are_blanked() {
+        // 4-bit indexed image (palette: 0 = white, 1 = blue, 2 = black) with an SMask.
+        let n = 20usize;
+        let mut idx = vec![0u8; n.div_ceil(2) * n];
+        for y in 0..n {
+            for x in 0..n {
+                let v = ((x + y) % 2 + 1) as u8;
+                let byte = y * n.div_ceil(2) + x / 2;
+                idx[byte] |= if x % 2 == 0 { v << 4 } else { v };
+            }
+        }
+        let alpha = vec![200u8; n * n];
+        let image = stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {n} /Height {n} /ColorSpace [/Indexed /DeviceRGB 2 <FFFFFF 0000FF 000000>] /BitsPerComponent 4 /SMask 9 0 R /Filter /FlateDecode"
+            ),
+            &flate(&idx),
+        );
+        let smask = stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {n} /Height {n} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"
+            ),
+            &flate(&alpha),
+        );
+        let mut objs = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 6 0 R >>".to_vec(),
+            b"\n".to_vec(),
+            image,
+            stream_obj("", b"q 100 0 0 100 50 50 cm /Im0 Do Q\n"),
+            b"\n".to_vec(),
+            b"\n".to_vec(),
+            smask,
+        ];
+        objs[3] = b"<< >>".to_vec();
+        objs[6] = b"<< >>".to_vec();
+        objs[7] = b"<< >>".to_vec();
+        let doc = Document::open(build_pdf_from_objects(&objs, 1), None).expect("open");
+        let out = redact(&doc, RedactOptions::default());
+        let pdf = open(&out);
+        let res = pdf.pages()[0].resources().clone();
+        let s = res
+            .x_objects
+            .keys()
+            .next()
+            .and_then(|k| res.x_objects.get::<Stream<'_>>(k.as_ref()))
+            .expect("image");
+        let data = s.decoded().expect("decode").to_vec();
+        let stride = n.div_ceil(2);
+        // 5 pt per sample: x 71..101 -> cols 4.2..10.2 => 4..=10; y 171..211 -> rows 4.2..12.2 => 4..=12.
+        for y in 0..n {
+            for x in 0..n {
+                let byte = data[y * stride + x / 2];
+                let v = if x % 2 == 0 { byte >> 4 } else { byte & 0xF };
+                if (4..=10).contains(&x) && (4..=12).contains(&y) {
+                    assert_eq!(v, 2, "palette black expected at ({x},{y})");
+                } else {
+                    assert_eq!(v, ((x + y) % 2 + 1) as u8, "untouched ({x},{y})");
+                }
+            }
+        }
+        let sm = s.dict().get::<Stream<'_>>(b"SMask").expect("smask kept");
+        let a = sm.decoded().expect("smask decode").to_vec();
+        for y in 0..n {
+            for x in 0..n {
+                let want = if (4..=10).contains(&x) && (4..=12).contains(&y) {
+                    0
+                } else {
+                    200
+                };
+                assert_eq!(a[y * n + x], want, "alpha ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn inline_image_under_box_is_replaced_and_others_survive() {
+        let mut content = b"q 100 0 0 100 50 50 cm\nBI /W 4 /H 4 /BPC 8 /CS /RGB ID\n".to_vec();
+        content.extend((0..48u8).map(|i| i.wrapping_mul(5)));
+        content
+            .extend_from_slice(b"\nEI Q\nq 40 0 0 40 300 20 cm\nBI /W 2 /H 2 /BPC 8 /CS /G ID\n");
+        content.extend_from_slice(&[10, 20, 30, 40]);
+        content.extend_from_slice(b"\nEI Q\n");
+        let doc =
+            Document::open(two_page_pdf(flate_rgb_image(), &content, b"\n"), None).expect("open");
+        let out = redact(&doc, RedactOptions::default());
+        let pdf = open(&out);
+        let ops = page_ops(&pdf, 0);
+        assert_eq!(ops.iter().filter(|(o, _)| o == "BI").count(), 1, "{ops:?}");
+        assert!(ops.iter().any(|(o, _)| o == "Do"));
+        Document::open(out, None)
+            .expect("reopen")
+            .render(0, 72.0)
+            .expect("render");
+    }
+
+    #[test]
+    fn image_inside_form_on_rotated_page_is_redacted() {
+        // The form wraps the image; the page is rotated 90 degrees, so upright (x, y) = PDF (y, x).
+        // Upright rect x 71..101, y 71..111 -> image cols 8..=24, rows 19..=31.
+        let form = stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Matrix [1 0 0 1 50 50] /Resources << /XObject << /Im0 5 0 R >> >>",
+            b"q 100 0 0 100 0 0 cm /Im0 Do Q\n",
+        );
+        let pdf_bytes = build_pdf_from_objects(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Rotate 90 /Resources << /XObject << /Fm0 7 0 R >> >> /Contents 6 0 R >>".to_vec(),
+                b"<< >>".to_vec(),
+                flate_rgb_image(),
+                stream_obj("", b"/Fm0 Do\n"),
+                form,
+            ],
+            1,
+        );
+        let doc = Document::open(pdf_bytes, None).expect("open");
+        let out = doc
+            .redact_with(
+                &[(0, vec![[71.0, 71.0, 30.0, 40.0]])],
+                [1.0, 0.0, 0.0],
+                SaveOptions::default(),
+                RedactOptions::default(),
+            )
+            .expect("redact");
+        let pdf = open(&out);
+        let page = &pdf.pages()[0];
+        let res = page.resources().clone();
+        // Find the (single) rewritten form, then its image.
+        let form_stream = res
+            .x_objects
+            .keys()
+            .next()
+            .and_then(|k| res.x_objects.get::<Stream<'_>>(k.as_ref()))
+            .expect("form");
+        assert_eq!(
+            res.x_objects.keys().count(),
+            1,
+            "original form must be dropped"
+        );
+        let fres = form_stream
+            .dict()
+            .get::<hayro::hayro_syntax::object::Dict<'_>>(b"Resources")
+            .expect("form resources");
+        let fx = fres
+            .get::<hayro::hayro_syntax::object::Dict<'_>>(b"XObject")
+            .expect("form xobjects");
+        assert_eq!(fx.keys().count(), 1);
+        let img = fx
+            .get::<Stream<'_>>(fx.keys().next().expect("key").as_ref())
+            .expect("image");
+        let data = img.decoded().expect("decode").to_vec();
+        for y in 0..IMG {
+            for x in 0..IMG {
+                let px = &data[(y * IMG + x) * 3..(y * IMG + x) * 3 + 3];
+                let hit = (8..=24).contains(&x) && (19..=31).contains(&y);
+                let want = if hit { FILL } else { sample(x, y) };
+                assert_eq!(px, want, "sample ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn filled_panel_is_cut_around_the_box_and_frames_survive() {
+        // Panel (PDF 20,20 300x150 -> upright y 130..280) is cut; the stroked frame around it
+        // never touches the box, so it is kept whole. A near-full-page background is kept too.
+        let content = b"0.9 0.9 0.9 rg 0 0 400 300 re f\n\
+0 0.5 0 rg 20 20 300 150 re f\n\
+0 0 1 RG 4 w 10 10 380 280 re S\n";
+        let doc = Document::open(one_page_pdf(flate_rgb_image(), content), None).expect("open");
+        let out = redact(&doc, RedactOptions::default());
+        let pdf = open(&out);
+        let ops = page_ops(&pdf, 0);
+        assert!(
+            has_op(&ops, "re", &[0.0, 0.0, 400.0, 300.0]),
+            "background kept"
+        );
+        assert!(
+            has_op(&ops, "re", &[10.0, 10.0, 380.0, 280.0]),
+            "frame kept"
+        );
+        assert!(
+            !has_op(&ops, "re", &[20.0, 20.0, 300.0, 150.0]),
+            "panel replaced by fragments"
+        );
+        assert!(ops.iter().filter(|(o, _)| o == "re").count() >= 5);
+        let rendered = Document::open(out, None)
+            .expect("reopen")
+            .render(0, 72.0)
+            .expect("render");
+        let at = |x: u32, y: u32| {
+            let i = ((y * rendered.width + x) * 4) as usize;
+            [rendered.rgba[i], rendered.rgba[i + 1], rendered.rgba[i + 2]]
+        };
+        assert_eq!(at(86, 191), [255, 0, 0], "box");
+        assert_eq!(at(250, 250), [0, 128, 0], "panel remainder");
+        assert_eq!(at(60, 191), [0, 128, 0], "panel left of the box");
+        assert_eq!(at(386, 5), [230, 230, 230], "background");
+    }
+}

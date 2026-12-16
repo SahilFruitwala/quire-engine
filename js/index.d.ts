@@ -128,6 +128,15 @@ export interface PageRedaction {
   rects: Array<[number, number, number, number]>;
 }
 
+export interface RedactOptions extends SaveOptions {
+  /** Box colour as RGB in 0..1 (default black). */
+  color?: [number, number, number];
+  /** Blank image samples under redaction rects; undecodable images are dropped (default true). */
+  images?: boolean;
+  /** Remove painted vector paths/shadings intersecting redaction rects (default true). */
+  vectors?: boolean;
+}
+
 export type PageLabelStyle = "D" | "R" | "r" | "A" | "a" | "";
 
 export interface PageLabelRange {
@@ -206,7 +215,7 @@ export declare class EngineDocument {
   deleteAnnotation(page: number, annotIndex: number, options?: SaveOptions): Uint8Array;
   stampText(page: number, stamp: TextStamp, options?: SaveOptions): Uint8Array;
   stampImage(page: number, stamp: ImageStamp, options?: SaveOptions): Uint8Array;
-  redact(redactions: PageRedaction[], options?: SaveOptions & { color?: [number, number, number] }): Uint8Array;
+  redact(redactions: PageRedaction[], options?: RedactOptions): Uint8Array;
   pageLabels(): Array<{ page: number; style: PageLabelStyle; prefix: string | null; start: number }>;
   pageLabel(page: number): string;
   setPageLabels(ranges: PageLabelRange[], options?: SaveOptions): Uint8Array;

@@ -389,8 +389,10 @@ export class EngineDocument {
   }
 
   /**
-   * Truly redact rectangular regions on one or more pages (strips underlying text + paints opaque boxes).
+   * Truly redact rectangular regions on one or more pages: strips underlying text, blanks covered
+   * image samples, removes intersecting vector paths, then paints opaque boxes.
    * @param {Array<{ page: number, rects: Array<[number, number, number, number]> }>} redactions
+   * @param {{ color?: [number, number, number], compress?: boolean, images?: boolean, vectors?: boolean }} [options]
    */
   redact(redactions, options) {
     const pageList = [];
@@ -410,6 +412,8 @@ export class EngineDocument {
         g,
         b,
         Boolean(options?.compress),
+        options?.images !== false,
+        options?.vectors !== false,
       );
     } catch (err) {
       throw wrapWasmError(err);

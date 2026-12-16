@@ -199,6 +199,16 @@ impl PdfBuilder {
         self.import_dict_inner(xref, dict, id_map, skip_parent, 0)
     }
 
+    /// Import an arbitrary parsed object (dict, array, stream, scalar) as a `PdfObj`.
+    pub(crate) fn import_hayro_object(
+        &mut self,
+        xref: &XRef,
+        obj: Object<'_>,
+        id_map: &mut HashMap<ObjectIdentifier, u32>,
+    ) -> PdfObj {
+        self.import_object(xref, obj, id_map, false, 0)
+    }
+
     fn import_object(
         &mut self,
         xref: &XRef,

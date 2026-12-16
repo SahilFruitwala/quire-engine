@@ -8,7 +8,7 @@ use crate::ops::{
     Metadata, OutlineItem, SaveOptions, metadata_to_json, outline_to_json, search_matches_to_json,
 };
 use crate::text::text_items_to_json;
-use crate::{Document, EngineError, RenderedPage};
+use crate::{Document, EngineError, RedactOptions, RenderedPage};
 
 fn to_js_err(err: EngineError) -> JsValue {
     JsValue::from_str(&format!("{}:{}", err.code(), err))
@@ -313,6 +313,8 @@ impl WasmDocument {
         g: f32,
         b: f32,
         compress: bool,
+        images: bool,
+        vectors: bool,
     ) -> Result<Vec<u8>, JsValue> {
         if rects_flat.len() != pages.len() * 4 {
             return Err(to_js_err(EngineError::InvalidArgument(
@@ -332,7 +334,12 @@ impl WasmDocument {
         }
         let list: Vec<(usize, Vec<[f32; 4]>)> = by_page.into_iter().collect();
         self.inner
-            .redact(&list, [r, g, b], SaveOptions { compress })
+            .redact_with(
+                &list,
+                [r, g, b],
+                SaveOptions { compress },
+                RedactOptions { images, vectors },
+            )
             .map_err(to_js_err)
     }
 

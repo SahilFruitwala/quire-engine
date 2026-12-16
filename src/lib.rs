@@ -10,6 +10,8 @@ pub mod forms;
 pub mod labels;
 pub mod ops;
 pub mod redact;
+mod redact_image;
+mod redact_vector;
 pub mod signatures;
 pub mod text;
 #[cfg(target_arch = "wasm32")]
@@ -33,6 +35,7 @@ pub use encrypt::{EncryptOptions, Permissions};
 pub use forms::FormField;
 pub use labels::{PageLabelRange, PageLabelStyle};
 pub use ops::{Metadata, OutlineItem, SaveOptions, SearchMatch};
+pub use redact::RedactOptions;
 pub use signatures::SignatureInfo;
 pub use text::TextItem;
 
@@ -392,14 +395,26 @@ impl Document {
         annots::stamp_image(self, page_index, stamp, opts)
     }
 
-    /// Truly redact rectangular regions on one or more pages (strips underlying text + paints boxes).
+    /// Truly redact rectangular regions on one or more pages (strips underlying text, images and
+    /// vector paths, then paints boxes).
     pub fn redact(
         &self,
         redactions: &[(usize, Vec<[f32; 4]>)],
         color: [f32; 3],
         opts: SaveOptions,
     ) -> Result<Vec<u8>, EngineError> {
-        redact::redact_pages(self, redactions, color, opts)
+        redact::redact_pages(self, redactions, color, opts, RedactOptions::default())
+    }
+
+    /// Like [`Document::redact`], with control over image and vector redaction.
+    pub fn redact_with(
+        &self,
+        redactions: &[(usize, Vec<[f32; 4]>)],
+        color: [f32; 3],
+        opts: SaveOptions,
+        redact_opts: RedactOptions,
+    ) -> Result<Vec<u8>, EngineError> {
+        redact::redact_pages(self, redactions, color, opts, redact_opts)
     }
 
     /// Read `/PageLabels` ranges sorted by starting 0-based page index.
