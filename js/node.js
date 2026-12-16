@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { initSync } from "./quire_engine.js";
-import { EngineDocument, open, _markInitialized } from "./index.js";
+import { EngineDocument, QuireEngineError, open, _markInitialized } from "./index.js";
 
 const wasmBytes = readFileSync(new URL("./quire_engine_bg.wasm", import.meta.url));
 initSync({ module: wasmBytes });
@@ -9,4 +9,4 @@ _markInitialized();
 /** No-op in Node (module initializes synchronously on import). */
 export async function init() {}
 
-export { EngineDocument, open };
+export { EngineDocument, QuireEngineError, open };

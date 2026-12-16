@@ -1,3 +1,5 @@
+import { QuireEngineError } from "./index.js";
+
 /**
  * Lightweight Web Worker client for `quire-engine` (e.g. thumbnail rendering off the main thread).
  */
@@ -9,12 +11,12 @@ export class EngineWorkerClient {
   constructor(workerUrl = new URL("./worker.js", import.meta.url)) {
     this.#worker = new Worker(workerUrl, { type: "module" });
     this.#worker.addEventListener("message", (event) => {
-      const { id, ok, result, error } = event.data;
+      const { id, ok, result, code, error } = event.data;
       const entry = this.#pending.get(id);
       if (!entry) return;
       this.#pending.delete(id);
       if (ok) entry.resolve(result);
-      else entry.reject(new Error(error));
+      else entry.reject(new QuireEngineError(code || "internal", error));
     });
   }
 

@@ -3,6 +3,31 @@ import initWasm, { WasmDocument } from "./quire_engine.js";
 let initialized = false;
 let initPromise = null;
 
+export class QuireEngineError extends Error {
+  /** @type {string} */
+  code;
+
+  constructor(code, message) {
+    super(message);
+    this.name = "QuireEngineError";
+    this.code = code;
+  }
+}
+
+function wrapWasmError(err) {
+  if (err instanceof QuireEngineError) return err;
+  const raw = err instanceof Error ? err.message : String(err);
+  const colon = raw.indexOf(":");
+  if (colon > 0) {
+    const code = raw.slice(0, colon);
+    const msg = raw.slice(colon + 1).trim();
+    if (/^[a-z-]+$/.test(code)) {
+      return new QuireEngineError(code, msg || raw);
+    }
+  }
+  return new QuireEngineError("internal", raw);
+}
+
 /**
  * Initialize the WASM module (browser / bundler).
  * Safe to call multiple times; subsequent calls are no-ops.
@@ -27,7 +52,7 @@ function toBytes(data) {
   if (ArrayBuffer.isView(data)) {
     return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   }
-  throw new TypeError("open() expects a Uint8Array or ArrayBuffer");
+  throw new QuireEngineError("invalid-argument", "open() expects a Uint8Array or ArrayBuffer");
 }
 
 export class EngineDocument {
@@ -39,7 +64,7 @@ export class EngineDocument {
 
   #assertOpen() {
     if (!this.#handle) {
-      throw new Error("EngineDocument has already been freed");
+      throw new QuireEngineError("freed", "EngineDocument has already been freed");
     }
     return this.#handle;
   }
@@ -54,8 +79,12 @@ export class EngineDocument {
    * @returns {{ width: number, height: number }}
    */
   pageSize(page) {
-    const dims = this.#assertOpen().pageSize(page);
-    return { width: dims[0], height: dims[1] };
+    try {
+      const dims = this.#assertOpen().pageSize(page);
+      return { width: dims[0], height: dims[1] };
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
   }
 
   /**
@@ -63,7 +92,12 @@ export class EngineDocument {
    * @returns {{ width: number, height: number, data: Uint8Array }}
    */
   render(page, dpi = 150) {
-    const rendered = this.#assertOpen().render(page, dpi);
+    let rendered;
+    try {
+      rendered = this.#assertOpen().render(page, dpi);
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
     try {
       const width = rendered.width;
       const height = rendered.height;
@@ -79,8 +113,12 @@ export class EngineDocument {
    * @returns {Array<{ str: string, x: number, y: number, w: number, h: number }>}
    */
   text(page) {
-    const json = this.#assertOpen().textJson(page);
-    return JSON.parse(json);
+    try {
+      const json = this.#assertOpen().textJson(page);
+      return JSON.parse(json);
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
   }
 
   /** Release WASM memory owned by this document. */
@@ -104,9 +142,13 @@ export class EngineDocument {
  */
 export function open(data, options) {
   if (!initialized) {
-    throw new Error("quire-engine is not initialized; call await init() first");
+    throw new QuireEngineError("not-initialized", "quire-engine is not initialized; call await init() first");
   }
   const bytes = toBytes(data);
   const password = options?.password ?? undefined;
-  return new EngineDocument(new WasmDocument(bytes, password));
+  try {
+    return new EngineDocument(new WasmDocument(bytes, password));
+  } catch (err) {
+    throw wrapWasmError(err);
+  }
 }

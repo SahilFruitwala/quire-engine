@@ -11,7 +11,10 @@
       "default": "./pkg/index.js"
     },
     "./worker": "./pkg/worker.js",
-    "./worker-client": "./pkg/worker-client.js"
+    "./worker-client": {
+      "types": "./pkg/worker-client.d.ts",
+      "default": "./pkg/worker-client.js"
+    }
   },
   "scripts": {
     "build:wasm": "bash scripts/build-wasm.sh",

@@ -90,3 +90,50 @@ fn invalid_inputs_return_errors() {
         Err(EngineError::InvalidArgument(_))
     ));
 }
+
+#[test]
+fn cropped_out_text_is_excluded() {
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    let stream = b"BT /F1 12 Tf 10 10 Td (Outside) Tj 120 120 Td (Inside) Tj ET";
+    let obj5 = format!("5 0 obj\n<< /Length {} >>\nstream\n", stream.len());
+    let mut obj5_bytes = obj5.into_bytes();
+    obj5_bytes.extend_from_slice(stream);
+    obj5_bytes.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let objects: Vec<&[u8]> = vec![
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /CropBox [100 100 250 250] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        &obj5_bytes,
+    ];
+
+    for obj in &objects {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(obj);
+    }
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+
+    let doc = Document::open(pdf, None).expect("open cropped pdf");
+    let size = doc.page_size(0).expect("page size");
+    assert!((size.width - 150.0).abs() < 0.01);
+    assert!((size.height - 150.0).abs() < 0.01);
+
+    let items = doc.text(0).expect("extract text");
+    let joined: String = items.iter().map(|i| i.str.as_str()).collect::<Vec<_>>().join(" ");
+    assert!(joined.contains("Inside"), "expected Inside, got {joined:?}");
+    assert!(!joined.contains("Outside"), "cropped-out text leaked: {joined:?}");
+}

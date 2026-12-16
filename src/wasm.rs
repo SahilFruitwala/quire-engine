@@ -6,7 +6,7 @@ use crate::text::text_items_to_json;
 use crate::{Document, EngineError, RenderedPage};
 
 fn to_js_err(err: EngineError) -> JsValue {
-    JsValue::from_str(&err.to_string())
+    JsValue::from_str(&format!("{}:{}", err.code(), err))
 }
 
 #[wasm_bindgen]

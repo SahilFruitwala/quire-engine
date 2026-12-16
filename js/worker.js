@@ -58,6 +58,11 @@ self.addEventListener("message", async (event) => {
         throw new Error(`Unknown worker op: ${op}`);
     }
   } catch (err) {
-    self.postMessage({ id, ok: false, error: err instanceof Error ? err.message : String(err) });
+    self.postMessage({
+      id,
+      ok: false,
+      code: err && typeof err === "object" && "code" in err ? err.code : "internal",
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 });

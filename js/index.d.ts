@@ -1,3 +1,19 @@
+export type EngineErrorCode =
+  | "password"
+  | "encrypted"
+  | "invalid-pdf"
+  | "page-out-of-range"
+  | "invalid-argument"
+  | "freed"
+  | "not-initialized"
+  | "internal";
+
+export declare class QuireEngineError extends Error {
+  readonly name: "QuireEngineError";
+  readonly code: EngineErrorCode;
+  constructor(code: EngineErrorCode, message: string);
+}
+
 export interface OpenOptions {
   password?: string;
 }

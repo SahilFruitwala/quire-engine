@@ -30,18 +30,29 @@ pub fn extract_page_text<'a>(page: &'a Page<'a>) -> Vec<TextItem> {
     let cache = InterpreterCache::new();
     let settings = InterpreterSettings::default();
     let mut state = Context::new(transform, target, &cache, page.xref(), settings);
-    let mut device = TextDevice::default();
+    let mut device = TextDevice::new(target);
 
     interpret_page(page, &mut state, &mut device);
     device.finish()
 }
 
-#[derive(Default)]
 struct TextDevice {
+    page_rect: Rect,
     items: Vec<TextItem>,
     current: Option<ActiveSpan>,
     /// Tracks the previous Fill run so FillStroke doesn't duplicate text.
     last_fill_sig: Option<(usize, i64, i64)>,
+}
+
+impl TextDevice {
+    fn new(page_rect: Rect) -> Self {
+        Self {
+            page_rect,
+            items: Vec::new(),
+            current: None,
+            last_fill_sig: None,
+        }
+    }
 }
 
 struct ActiveSpan {
@@ -230,6 +241,9 @@ impl<'a> Device<'a> for TextDevice {
 
             let local_rect = glyph_local_rect(glyph, glyphs.get(idx + 1), props.transform);
             let bbox = transform_rect_bbox(full_transform, local_rect);
+            if !rects_intersect(bbox, self.page_rect) {
+                continue;
+            }
             let end = full_transform * Point::new(local_rect.x1, 0.0);
 
             self.push_glyph(&buf, bbox, origin, end, dir, em_height);
@@ -267,7 +281,7 @@ fn glyph_local_rect(
                     bbox.x0.min(0.0),
                     bbox.y0.min(-200.0),
                     bbox.x1.max(250.0),
-                    bbox.y1.max(750.0),
+                    bbox.y1.max(850.0),
                 )
             } else {
                 // Whitespace or empty outline: estimate advance from next glyph if available.
@@ -291,6 +305,10 @@ fn glyph_local_rect(
             Rect::new(0.0, -200.0, adv, 800.0)
         }
     }
+}
+
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.x1 >= b.x0 && a.x0 <= b.x1 && a.y1 >= b.y0 && a.y0 <= b.y1
 }
 
 fn transform_rect_bbox(t: Affine, r: Rect) -> Rect {

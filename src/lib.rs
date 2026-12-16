@@ -10,6 +10,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_syntax::DecryptionError;
 use hayro::hayro_syntax::LoadPdfError;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
@@ -40,7 +41,9 @@ pub struct RenderedPage {
 /// Errors returned by `quire-engine`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineError {
-    /// Failed to decrypt an encrypted PDF (missing or wrong password, or unsupported handler).
+    /// Missing or incorrect password for an encrypted PDF.
+    Password,
+    /// Unsupported or invalid PDF encryption handler.
     Encrypted(String),
     /// The input bytes could not be parsed as a valid PDF.
     InvalidPdf(String),
@@ -50,9 +53,23 @@ pub enum EngineError {
     InvalidArgument(String),
 }
 
+impl EngineError {
+    /// Stable machine-readable error code for JS/Worker consumers.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::Encrypted(_) => "encrypted",
+            Self::InvalidPdf(_) => "invalid-pdf",
+            Self::PageOutOfRange { .. } => "page-out-of-range",
+            Self::InvalidArgument(_) => "invalid-argument",
+        }
+    }
+}
+
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Password => write!(f, "missing or incorrect password"),
             Self::Encrypted(msg) => write!(f, "encrypted PDF: {msg}"),
             Self::InvalidPdf(msg) => write!(f, "invalid PDF: {msg}"),
             Self::PageOutOfRange { page, count } => {
@@ -80,7 +97,10 @@ impl Document {
         };
         match res {
             Ok(pdf) => Ok(Self { pdf }),
-            Err(LoadPdfError::Decryption(err)) => Err(EngineError::Encrypted(format!("{err:?}"))),
+            Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected)) => {
+                Err(EngineError::Password)
+            }
+            Err(LoadPdfError::Decryption(err)) => Err(EngineError::Encrypted(err.to_string())),
             Err(LoadPdfError::Invalid) => {
                 Err(EngineError::InvalidPdf("failed to parse PDF".to_string()))
             }
