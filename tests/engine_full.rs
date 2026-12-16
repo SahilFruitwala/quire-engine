@@ -617,3 +617,62 @@ fn multi_hit_search_tight_boxes() {
         hits[1]
     );
 }
+
+#[test]
+fn user_unit_scales_page_size_and_render() {
+    let pdf = build_pdf_from_objects(
+        &[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /UserUnit 3 >>".to_vec(),
+        ],
+        1,
+    );
+    let doc = Document::open(pdf, None).expect("open");
+    let size = doc.page_size(0).expect("page_size");
+    assert!((size.width - 300.0).abs() < 0.01, "got {}", size.width);
+    assert!((size.height - 150.0).abs() < 0.01, "got {}", size.height);
+
+    let rendered = doc.render(0, 72.0).expect("render");
+    assert_eq!(rendered.width, 300);
+    assert_eq!(rendered.height, 150);
+}
+
+#[test]
+fn negative_font_size_rtl_search_and_redaction() {
+    let stream = b"BT /F1 -20 Tf 350 200 Td (Alpha Beta) Tj ET\n";
+    let obj5 = format!(
+        "<< /Length {} >>\nstream\n{}\nendstream",
+        stream.len(),
+        std::str::from_utf8(stream).expect("utf8")
+    );
+    let pdf = build_pdf_from_objects(
+        &[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            obj5.into_bytes(),
+        ],
+        1,
+    );
+    let doc = Document::open(pdf, None).expect("open");
+    let hits = doc.search("Beta", true).expect("search Beta");
+    assert_eq!(hits.len(), 1);
+    let rects: Vec<[f32; 4]> = hits
+        .iter()
+        .map(|h| [h.x - 1.0, h.y - 1.0, h.w + 2.0, h.h + 2.0])
+        .collect();
+    let redacted_bytes = doc
+        .redact(&[(0, rects)], [0.0, 0.0, 0.0], SaveOptions::default())
+        .expect("redact");
+    let redacted = Document::open(redacted_bytes, None).expect("reopen");
+    assert!(
+        redacted.search("Beta", true).expect("search").is_empty(),
+        "expected Beta to be redacted"
+    );
+    assert!(
+        !redacted.search("Alpha", true).expect("search").is_empty(),
+        "expected Alpha to survive partial RTL redaction"
+    );
+}

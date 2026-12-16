@@ -125,11 +125,15 @@ impl Document {
         self.pdf.pages().len()
     }
 
-    /// Upright page size in PDF points (72 DPI), accounting for `/CropBox` and `/Rotate`.
+    /// Upright page size in PDF points (72 DPI), accounting for `/CropBox`, `/Rotate`, and `/UserUnit`.
     pub fn page_size(&self, page_index: usize) -> Result<PageSize, EngineError> {
         let page = self.get_page(page_index)?;
         let (width, height) = page.render_dimensions();
-        Ok(PageSize { width, height })
+        let user_unit = page_user_unit(page);
+        Ok(PageSize {
+            width: width * user_unit,
+            height: height * user_unit,
+        })
     }
 
     /// Render a single 0-based page to an unpremultiplied RGBA8 bitmap at the requested DPI.
@@ -141,7 +145,8 @@ impl Document {
         }
 
         let page = self.get_page(page_index)?;
-        let scale = dpi / 72.0;
+        let user_unit = page_user_unit(page);
+        let scale = (dpi / 72.0) * user_unit;
         let (base_w, base_h) = page.render_dimensions();
         let target_w = (base_w * scale) as u32;
         let target_h = (base_h * scale) as u32;
@@ -351,4 +356,12 @@ impl Document {
             count: pages.len(),
         })
     }
+}
+
+/// Read a page's `/UserUnit` scale factor (default `1.0` per PDF 1.6+).
+pub(crate) fn page_user_unit(page: &hayro::hayro_syntax::page::Page<'_>) -> f32 {
+    page.raw()
+        .get::<f32>(b"UserUnit")
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .unwrap_or(1.0)
 }

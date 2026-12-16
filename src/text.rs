@@ -22,8 +22,22 @@ pub struct TextItem {
     pub h: f32,
 }
 
+/// A positioned text span along with per-character bounding boxes in upright page points.
+pub(crate) struct PositionedTextItem {
+    pub item: TextItem,
+    pub char_boxes: Vec<Option<Rect>>,
+}
+
 /// Extract positioned text items from a single page.
 pub fn extract_page_text<'a>(page: &'a Page<'a>) -> Vec<TextItem> {
+    extract_page_text_with_boxes(page)
+        .into_iter()
+        .map(|p| p.item)
+        .collect()
+}
+
+/// Extract positioned text items with per-character bounding boxes (scaled by `/UserUnit`).
+pub(crate) fn extract_page_text_with_boxes<'a>(page: &'a Page<'a>) -> Vec<PositionedTextItem> {
     let (width, height) = page.render_dimensions();
     let target = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
     let transform = page.initial_transform(true).to_kurbo();
@@ -33,12 +47,27 @@ pub fn extract_page_text<'a>(page: &'a Page<'a>) -> Vec<TextItem> {
     let mut device = TextDevice::new(target);
 
     interpret_page(page, &mut state, &mut device);
-    device.finish()
+    let mut items = device.finish();
+
+    let uu = f64::from(crate::page_user_unit(page));
+    if (uu - 1.0).abs() > f64::EPSILON {
+        let uu_f32 = uu as f32;
+        for entry in &mut items {
+            entry.item.x *= uu_f32;
+            entry.item.y *= uu_f32;
+            entry.item.w *= uu_f32;
+            entry.item.h *= uu_f32;
+            for r in entry.char_boxes.iter_mut().flatten() {
+                *r = Rect::new(r.x0 * uu, r.y0 * uu, r.x1 * uu, r.y1 * uu);
+            }
+        }
+    }
+    items
 }
 
 struct TextDevice {
     page_rect: Rect,
-    items: Vec<TextItem>,
+    items: Vec<PositionedTextItem>,
     current: Option<ActiveSpan>,
     /// Tracks the previous Fill run so FillStroke doesn't duplicate text.
     last_fill_sig: Option<(usize, i64, i64)>,
@@ -57,6 +86,7 @@ impl TextDevice {
 
 struct ActiveSpan {
     text: String,
+    char_boxes: Vec<Option<Rect>>,
     min_x: f64,
     min_y: f64,
     max_x: f64,
@@ -72,21 +102,27 @@ struct ActiveSpan {
 
 impl TextDevice {
     fn flush_current(&mut self) {
-        if let Some(span) = self.current.take() {
-            let trimmed = span.text.trim();
-            if !trimmed.is_empty() {
-                self.items.push(TextItem {
-                    str: trimmed.to_string(),
-                    x: span.min_x as f32,
-                    y: span.min_y as f32,
-                    w: (span.max_x - span.min_x).max(0.0) as f32,
-                    h: (span.max_y - span.min_y).max(0.0) as f32,
+        if let Some(mut span) = self.current.take() {
+            while span.text.ends_with(char::is_whitespace) {
+                span.text.pop();
+                span.char_boxes.pop();
+            }
+            if !span.text.is_empty() {
+                self.items.push(PositionedTextItem {
+                    item: TextItem {
+                        str: span.text,
+                        x: span.min_x as f32,
+                        y: span.min_y as f32,
+                        w: (span.max_x - span.min_x).max(0.0) as f32,
+                        h: (span.max_y - span.min_y).max(0.0) as f32,
+                    },
+                    char_boxes: span.char_boxes,
                 });
             }
         }
     }
 
-    fn finish(mut self) -> Vec<TextItem> {
+    fn finish(mut self) -> Vec<PositionedTextItem> {
         self.flush_current();
         self.items
     }
@@ -121,13 +157,18 @@ impl TextDevice {
                     && !span.text.ends_with(char::is_whitespace)
                 {
                     span.text.push(' ');
+                    span.char_boxes.push(None);
                 }
                 if is_whitespace {
                     if !span.text.ends_with(' ') {
                         span.text.push(' ');
+                        span.char_boxes.push(Some(bbox));
                     }
                 } else {
-                    span.text.push_str(unicode);
+                    for ch in unicode.chars() {
+                        span.text.push(ch);
+                        span.char_boxes.push(Some(bbox));
+                    }
                 }
                 span.min_x = span.min_x.min(bbox.x0);
                 span.min_y = span.min_y.min(bbox.y0);
@@ -145,8 +186,10 @@ impl TextDevice {
             return;
         }
 
+        let char_count = unicode.chars().count();
         self.current = Some(ActiveSpan {
             text: unicode.to_string(),
+            char_boxes: vec![Some(bbox); char_count],
             min_x: bbox.x0,
             min_y: bbox.y0,
             max_x: bbox.x1,

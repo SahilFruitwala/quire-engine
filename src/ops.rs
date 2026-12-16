@@ -301,10 +301,13 @@ pub fn search_document(
         return Ok(Vec::new());
     }
 
+    let pages = doc.pdf().pages();
     let mut matches = Vec::new();
-    for page in 0..doc.page_count() {
-        let items = doc.text(page)?;
-        for item in items {
+    for (page, page_obj) in pages.iter().enumerate() {
+        let positioned = crate::text::extract_page_text_with_boxes(page_obj);
+        for entry in positioned {
+            let item = entry.item;
+            let char_boxes = entry.char_boxes;
             let orig_chars: Vec<char> = item.str.chars().collect();
             let total_chars = orig_chars.len();
             if total_chars < needle_len {
@@ -315,22 +318,46 @@ pub fn search_document(
             } else {
                 orig_chars.iter().flat_map(|c| c.to_lowercase()).collect()
             };
-            // Only use proportional char indexing when lowercasing preserves char count.
-            if hay_chars.len() == total_chars {
+            if hay_chars.len() == total_chars && char_boxes.len() == total_chars {
                 let mut pos = 0usize;
                 while pos + needle_len <= total_chars {
                     if hay_chars[pos..pos + needle_len] == needle_chars[..] {
-                        let frac_start = pos as f32 / total_chars as f32;
-                        let frac_len = needle_len as f32 / total_chars as f32;
                         let matched_str: String =
                             orig_chars[pos..pos + needle_len].iter().collect();
+                        let mut min_x = f64::INFINITY;
+                        let mut min_y = f64::INFINITY;
+                        let mut max_x = f64::NEG_INFINITY;
+                        let mut max_y = f64::NEG_INFINITY;
+                        for b in char_boxes[pos..pos + needle_len].iter().flatten() {
+                            min_x = min_x.min(b.x0);
+                            min_y = min_y.min(b.y0);
+                            max_x = max_x.max(b.x1);
+                            max_y = max_y.max(b.y1);
+                        }
+                        let (x, y, w, h) = if min_x.is_finite() {
+                            (
+                                min_x as f32,
+                                min_y as f32,
+                                (max_x - min_x).max(0.0) as f32,
+                                (max_y - min_y).max(0.0) as f32,
+                            )
+                        } else {
+                            let frac_start = pos as f32 / total_chars as f32;
+                            let frac_len = needle_len as f32 / total_chars as f32;
+                            (
+                                item.x + item.w * frac_start,
+                                item.y,
+                                item.w * frac_len,
+                                item.h,
+                            )
+                        };
                         matches.push(SearchMatch {
                             page,
                             str: matched_str,
-                            x: item.x + item.w * frac_start,
-                            y: item.y,
-                            w: item.w * frac_len,
-                            h: item.h,
+                            x,
+                            y,
+                            w,
+                            h,
                         });
                         pos += needle_len;
                     } else {

@@ -45,6 +45,7 @@ pub fn redact_pages(
                 count: pages.len(),
             });
         }
+        let uu = f64::from(crate::page_user_unit(&pages[*page_idx]));
         let entry = page_rects.entry(*page_idx).or_default();
         for &[x, y, w, h] in rects {
             if !x.is_finite()
@@ -59,10 +60,10 @@ pub fn redact_pages(
                 ));
             }
             entry.push(Rect::new(
-                f64::from(x),
-                f64::from(y),
-                f64::from(x + w),
-                f64::from(y + h),
+                f64::from(x) / uu,
+                f64::from(y) / uu,
+                f64::from(x + w) / uu,
+                f64::from(y + h) / uu,
             ));
         }
     }
