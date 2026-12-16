@@ -58,7 +58,7 @@ pub use vello_cpu;
 use vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::peniko::{Compose, Fill, Mix};
-use vello_cpu::{Mask, Pixmap, RenderContext, peniko};
+use vello_cpu::{Pixmap, RenderContext, peniko};
 
 mod clip;
 mod glyph;
@@ -103,7 +103,7 @@ pub(crate) struct Renderer<'a> {
     global: &'a GlobalState,
     pub(crate) ctx: &'a mut RenderContext,
     pub(crate) inside_pattern: bool,
-    pub(crate) soft_mask_cache: FxHashMap<u128, Mask>,
+    pub(crate) soft_mask_cache: FxHashMap<u128, mask::SoftMaskEntry>,
     pub(crate) in_type3_glyph: bool,
     /// Whether the target is known to be fully opaque outside of transparency groups.
     pub(crate) opaque_target: bool,
@@ -145,17 +145,21 @@ impl<'r> Renderer<'r> {
         ctx
     }
 
-    fn apply_draw_props(&mut self, props: &DrawProps<'_>) {
+    /// `bbox` is a user-space box that contains everything the draw can touch (anti-aliased edges
+    /// aside), or `None` if that is not known. It only limits how much of a soft mask is computed.
+    fn apply_draw_props(&mut self, props: &DrawProps<'_>, bbox: Option<Rect>) {
         self.ctx.set_transform(props.transform);
-        self.apply_soft_mask(props.soft_mask.as_ref());
+        let device_bbox = bbox.map(|bbox| props.transform.transform_rect_bbox(bbox));
+        self.apply_soft_mask(props.soft_mask.as_ref(), device_bbox);
         self.note_blend_mode(props.blend_mode);
         self.ctx
             .set_blend_mode(convert_blend_mode(props.blend_mode));
     }
 
-    fn apply_image_props(&mut self, props: &ImageDrawProps<'_>) {
+    /// `device_bbox` contains everything the image draw can touch, see [`Self::apply_draw_props`].
+    fn apply_image_props(&mut self, props: &ImageDrawProps<'_>, device_bbox: Option<Rect>) {
         self.ctx.set_transform(props.transform);
-        self.apply_soft_mask(props.soft_mask.as_ref());
+        self.apply_soft_mask(props.soft_mask.as_ref(), device_bbox);
         self.note_blend_mode(props.blend_mode);
         self.ctx
             .set_blend_mode(convert_blend_mode(props.blend_mode));
