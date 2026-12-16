@@ -1,0 +1,239 @@
+{
+  "when": "2026-12-16T14:10:06.254Z",
+  "engine": "quire-engine (hayro 0.10 WASM)",
+  "mupdf": "mupdf npm 1.28.6 WASM",
+  "pages": 3,
+  "runs": 5,
+  "dpis": [
+    72,
+    150
+  ],
+  "node": "v24.24.0",
+  "platform": "linux x64",
+  "summary": {
+    "72": {
+      "files": 10,
+      "geomean": 2.6699706152282454,
+      "min": 0.7752995707817616,
+      "max": 8.830483362544838
+    },
+    "150": {
+      "files": 10,
+      "geomean": 3.052230066324004,
+      "min": 1.1352920145029122,
+      "max": 12.228680420690942
+    }
+  },
+  "rows": [
+    {
+      "file": "text-500.pdf",
+      "path": "/home/ubuntu/Coding/quire-bench/corpus/text-500.pdf",
+      "size": 2144757,
+      "dpi72": {
+        "pages": 3,
+        "quireMs": 56.85695499999997,
+        "mupdfMs": 20.27971500000001,
+        "ratio": 2.8036367868088847,
+        "quireErr": null,
+        "mupdfErr": null
+      },
+      "dpi150": {
+        "pages": 3,
+        "quireMs": 104.35287599999992,
+        "mupdfMs": 26.27064499999983,
+        "ratio": 3.9722235978599154,
+        "quireErr": null,
+        "mupdfErr": null
+      }
+    },
+    {
+      "file": "text-500-zip.pdf",
+      "path": "/home/ubuntu/Coding/quire-bench/corpus/text-500-zip.pdf",
+      "size": 262486,
+      "dpi72": {
+        "pages": 3,
+        "quireMs": 57.555517000000236,
+        "mupdfMs": 17.000821000000087,
+        "ratio": 3.385455149489542,
+        "quireErr": null,
+        "mupdfErr": null
+      },
+      "dpi150": {
+        "pages": 3,
+        "quireMs": 113.89333000000033,
+        "mupdfMs": 22.41785600000003,
+        "ratio": 5.080473797315862,
+        "quireErr": null,
+        "mupdfErr": null
+      }
+    },
+    {
+      "file": "balloon_a1b_jp2k.pdf",
+      "path": "/home/ubuntu/Coding/quire/tests/corpus/third-party/openpreserve__format-corpus/pdfCabinetOfHorrors/balloon_a1b_jp2k.pdf",
+      "size": 698427,
+      "dpi72": {
+        "pages": 1,
+        "quireMs": 2036.998336999999,
+        "mupdfMs": 1323.553729000001,
+        "ratio": 1.5390371334143227,
+        "quireErr": null,
+        "mupdfErr": null
+      },
+      "dpi150": {
+        "pages": 1,
+        "quireMs": 2771.8764630000005,
+        "mupdfMs": 2181.234881999997,
+        "ratio": 1.2707831173405948,
+        "quireErr": null,
+        "mupdfErr": null
+      }
+    },
+    {
+      "file": "veraPDFHiRes.pdf",
+      "path": "/home/ubuntu/Coding/quire/tests/corpus/third-party/openpreserve__format-corpus/pdfCabinetOfHorrors/veraPDFHiRes.pdf",
+      "size": 65205,
+      "dpi72": {
+        "pages": 1,
+        "quireMs": 128.11148700000194,
+        "mupdfMs": 14.507868000000599,
+        "ratio": 8.830483362544838,
+        "quireErr": null,
+        "mupdfErr": null
+      },
+      "dpi150": {
+        "pages": 1,
+        "quireMs": 138.08936299999914,
+        "mupdfMs": 83.15277900000365,
+        "ratio": 1.660670450953817,
+        "quireErr": null,
+        "mupdfErr": null
+      }
+    },
+    {
+      "file": "lzw.pdf",
+      "path": "/home/ubuntu/Coding/quire/crates/core/tests/data/images/lzw.pdf",
+      "size": 8242,
+      "dpi72": {
+        "pages": 1,
+        "quireMs": 1.0684760000003735,
+        "mupdfMs": 0.7860520000031102,
+        "ratio": 1.3592942960467576,
+        "quireErr": null,
+        "mupdfErr": null
+      },
+      "dpi150": {
+        "pages": 1,
+        "quireMs": 0.9789289999971515,
+        "mupdfMs": 0.46982800000114366,
+        "ratio": 2.0835901649002797,
+        "quireErr": null,
+        "mupdfErr": null
+      }
+    },
+    {
+      "file": "classic.pdf",
+      "path": "/home/ubuntu/Coding/quire/tests/corpus/generated/classic.pdf",
+      "size": 1059,
+      "dpi72": {
+        "pages": 3,
+        "quireMs": 13.391961000001174,
+        "mupdfMs": 2.5503009999956703,
+        "ratio": 5.251129572557871,
+        "quireErr": null,
+        "mupdfErr": null
+      },
+      "dpi150": {
+        "pages": 3,
+        "quireMs": 28.634938000002876,
+        "mupdfMs": 5.317553000000771,
+        "ratio": 5.384984033069106,
+        "quireErr": null,
+        "mupdfErr": null
+      }
+    },
+    {
+      "file": "fonts-truetype-simple.pdf",
+      "path": "/home/ubuntu/Coding/quire/tests/corpus/generated/fonts-truetype-simple.pdf",
+      "size": 31719,
+      "dpi72": {
+        "pages": 2,
+        "quireMs": 8.26892200000293,
+        "mupdfMs": 3.0686750000022585,
+        "ratio": 2.694622923573479,
+        "quireErr": null,
+        "mupdfErr": null
+      },
+      "dpi150": {
+        "pages": 2,
+        "quireMs": 26.192846999998437,
+        "mupdfMs": 4.664646999997785,
+        "ratio": 5.615183099602365,
+        "quireErr": null,
+        "mupdfErr": null
+      }
+    },
+    {
+      "file": "transparency-smask-tr.pdf",
+      "path": "/home/ubuntu/Coding/quire/tests/corpus/generated/transparency-smask-tr.pdf",
+      "size": 1302,
+      "dpi72": {
+        "pages": 1,
+        "quireMs": 7.868499000003794,
+        "mupdfMs": 1.3708470000055968,
+        "ratio": 5.739881255874412,
+        "quireErr": null,
+        "mupdfErr": null
+      },
+      "dpi150": {
+        "pages": 1,
+        "quireMs": 32.28733600000123,
+        "mupdfMs": 2.640295999997761,
+        "ratio": 12.228680420690942,
+        "quireErr": null,
+        "mupdfErr": null
+      }
+    },
+    {
+      "file": "transparency-knockout.pdf",
+      "path": "/home/ubuntu/Coding/quire/tests/corpus/generated/transparency-knockout.pdf",
+      "size": 3287,
+      "dpi72": {
+        "pages": 1,
+        "quireMs": 6.635682000000088,
+        "mupdfMs": 3.979511999998067,
+        "ratio": 1.667461236453945,
+        "quireErr": null,
+        "mupdfErr": null
+      },
+      "dpi150": {
+        "pages": 1,
+        "quireMs": 24.077999000001,
+        "mupdfMs": 12.781691999996838,
+        "ratio": 1.8837880775101572,
+        "quireErr": null,
+        "mupdfErr": null
+      }
+    },
+    {
+      "file": "PatternTextInsideText.pdf",
+      "path": "/home/ubuntu/Coding/quire/tests/corpus/third-party/pdf-association__safedocs/Miscellaneous Targeted Test PDFs/PatternTextInsideText.pdf",
+      "size": 1275,
+      "dpi72": {
+        "pages": 1,
+        "quireMs": 5.1356959999975516,
+        "mupdfMs": 6.624144000001252,
+        "ratio": 0.7752995707817616,
+        "quireErr": null,
+        "mupdfErr": null
+      },
+      "dpi150": {
+        "pages": 1,
+        "quireMs": 8.408285999998043,
+        "mupdfMs": 7.40627599999425,
+        "ratio": 1.1352920145029122,
+        "quireErr": null,
+        "mupdfErr": null
+      }
+    }
+  ]
+}

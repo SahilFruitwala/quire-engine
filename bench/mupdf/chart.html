@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>quire-engine vs MuPDF-WASM</title>
+<style>
+  body { margin: 0; font-family: var(--font-sans); color: var(--foreground); }
+  h1 { font-size: 18px; font-weight: 600; margin: 0 0 4px; }
+  .sub { font-size: 12px; color: var(--muted-foreground); margin: 0 0 14px; line-height: 1.4; }
+  .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; }
+  .kpi .n { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--warning); }
+  .kpi .n.ok { color: var(--success); }
+  .kpi .c { font-size: 11px; color: var(--muted-foreground); margin-top: 2px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; }
+  .card h2 { margin: 0 0 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted-foreground); }
+  .row { display: grid; grid-template-columns: 150px 1fr 44px; gap: 8px; align-items: center; margin-bottom: 8px; }
+  .label { font-size: 11px; color: var(--muted-foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bars { display: flex; flex-direction: column; gap: 3px; }
+  .track { height: 14px; background: var(--secondary); border-radius: 3px; overflow: hidden; }
+  .fill { height: 100%; font-size: 10px; font-weight: 600; padding-left: 6px; display: flex; align-items: center; white-space: nowrap; color: var(--secondary-foreground); }
+  .val { font-size: 11px; font-variant-numeric: tabular-nums; text-align: right; }
+  .legend { display: flex; gap: 12px; font-size: 11px; color: var(--muted-foreground); margin-bottom: 8px; }
+  .sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  .note { font-size: 11px; color: var(--muted-foreground); margin-top: 10px; line-height: 1.45; }
+</style>
+</head>
+<body>
+  <h1>Measured: quire-engine vs MuPDF-WASM</h1>
+  <p class="sub">Linux x64 · Node 24 · first ≤3 pages · median of 5 runs after warmup · both engines WASM · pixel buffer read on both sides</p>
+  <div class="kpis">
+    <div class="kpi"><div class="n">2.67×</div><div class="c">Geomean slower @ 72 dpi (10 files)</div></div>
+    <div class="kpi"><div class="n">3.05×</div><div class="c">Geomean slower @ 150 dpi</div></div>
+    <div class="kpi"><div class="n ok">0.78×</div><div class="c">Best case: PatternText @ 72 dpi</div></div>
+  </div>
+  <div class="card">
+    <h2>Per-file ratio @ 150 dpi (quire ÷ mupdf)</h2>
+    <div class="legend">
+      <span><span class="sw" style="background:var(--chart-2)"></span>quire-engine</span>
+      <span><span class="sw" style="background:var(--chart-4)"></span>MuPDF 1.28.6</span>
+    </div>
+    <div id="rows"></div>
+  </div>
+  <p class="note">Worst outlier: transparency-smask-tr @ 150 dpi (12.2×). Text corpus pages ~4–5×. JP2K balloon closer (1.27×). Soft-mask pages remain the big gap.</p>
+<script>
+const data = [
+  { name: "text-500", q: 104.4, m: 26.3 },
+  { name: "text-500-zip", q: 113.9, m: 22.4 },
+  { name: "balloon JP2K", q: 2771.9, m: 2181.2 },
+  { name: "veraPDFHiRes", q: 138.1, m: 83.2 },
+  { name: "lzw", q: 1.0, m: 0.5 },
+  { name: "classic", q: 28.6, m: 5.3 },
+  { name: "fonts-ttf", q: 26.2, m: 4.7 },
+  { name: "smask-tr", q: 32.3, m: 2.6 },
+  { name: "knockout", q: 24.1, m: 12.8 },
+  { name: "PatternText", q: 8.4, m: 7.4 },
+];
+const max = Math.max(...data.flatMap(d => [d.q, d.m]));
+const root = document.getElementById("rows");
+for (const d of data) {
+  const ratio = d.q / d.m;
+  const el = document.createElement("div");
+  el.className = "row";
+  el.innerHTML = `
+    <div class="label" title="${d.name}">${d.name}</div>
+    <div class="bars">
+      <div class="track"><div class="fill" style="width:${(d.q/max)*100}%;background:var(--chart-2)">${d.q.toFixed(1)} ms</div></div>
+      <div class="track"><div class="fill" style="width:${(d.m/max)*100}%;background:var(--chart-4)">${d.m.toFixed(1)} ms</div></div>
+    </div>
+    <div class="val">${ratio.toFixed(2)}×</div>`;
+  root.appendChild(el);
+}
+</script>
+</body>
+</html>
