@@ -242,6 +242,14 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
     /// the kernel's internal representation (e.g., 0.0-1.0 for f32, 0-255 for u8).
     fn extract_color(color: PremulColor) -> [Self::Numeric; 4];
 
+    /// The exact RGBA8 bytes that clearing the buffer to `color` and packing it would produce,
+    /// if the kernel can tell without running the pipeline. Rows without any commands are then
+    /// written straight into the target (quire patch).
+    #[inline]
+    fn solid_rgba8(_color: PremulColor) -> Option<[u8; 4]> {
+        None
+    }
+
     /// Pack row scratch data into a row-major output buffer.
     fn pack(simd: S, scratch: &[Self::Numeric], width: usize, region: &mut Region<'_>);
 
@@ -464,19 +472,54 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
 ) {
     let scene_y = region.row_idx as u16 * Tile::HEIGHT;
     let row = &bucketer.rows()[region.row_idx];
-    let span = region.span().tile_aligned();
+    let mut span = region.span().tile_aligned();
 
     fine.set_row_y(scene_y);
-    fine.buffer_span = span;
     depth.clear();
 
     let has_cmds = !row.depth_cmds.is_empty() || !row.render_cmds.is_empty();
+
+    // quire patch: a row with no commands is just the clear color. Write it straight into the
+    // target instead of filling the scratch buffer and transposing it out in `pack`.
+    if !has_cmds
+        && let TargetInit::Clear(color) = target_init
+        && let Some(px) = T::solid_rgba8(color)
+    {
+        fill_region_solid(region, px);
+        return;
+    }
     let isolate_bg = root_is_blend_target
         && has_cmds
         && match target_init {
             TargetInit::SrcOver => true,
             TargetInit::Clear(color) => !color.is_transparent(),
         };
+
+    // quire patch: when every command of the row lies inside a narrower span, the columns outside
+    // it are just the clear color. Write those straight into the target and run the fine stage
+    // (clear, commands, pack) only over the covered span.
+    let mut packed = None;
+    if !isolate_bg
+        && let TargetInit::Clear(color) = target_init
+        && let Some(px) = T::solid_rgba8(color)
+        && let Some(extent) = row_extent(row).and_then(|e| e.intersect(span))
+        && (extent.pixel_x() > span.pixel_x() || extent.pixel_end() < span.pixel_end())
+    {
+        let rs = region.span();
+        let (x0, x1) = (rs.pixel_x(), rs.pixel_end());
+        let left_end = extent.pixel_x().clamp(x0, x1);
+        let right_start = extent.pixel_end().clamp(left_end, x1);
+        if left_end > x0 {
+            fill_region_solid(&mut region.sub_span(0, left_end - x0), px);
+        }
+        if right_start < x1 {
+            fill_region_solid(&mut region.sub_span(right_start - x0, x1 - right_start), px);
+        }
+        span = extent;
+        packed = Some((left_end - x0, right_start - left_end));
+    }
+    fine.buffer_span = span;
+
     if isolate_bg {
         fine.init_uncovered_range(span, region, target_init, depth);
         fine.push_buf(None);
@@ -509,7 +552,49 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
     }
 
     // Pack the composited result back into the pixmap.
-    fine.pack(region);
+    match packed {
+        Some((_, 0)) => {}
+        Some((x, width)) => fine.pack(&mut region.sub_span(x, width)),
+        None => fine.pack(region),
+    }
+}
+
+/// The tile-aligned span covering every command of `row`, or `None` if the row is empty or uses
+/// layers (quire patch).
+fn row_extent(row: &RowState) -> Option<TileAlignedSpan> {
+    let mut extent: Option<TileAlignedSpan> = None;
+    let mut add = |s: TileAlignedSpan| match &mut extent {
+        Some(e) => e.extend(s),
+        None => extent = Some(s),
+    };
+    for cmd in &row.depth_cmds {
+        add(cmd.span());
+    }
+    for cmd in &row.render_cmds {
+        match cmd {
+            RenderCmd::PaintFill(fill) => add(fill.span),
+            _ => return None,
+        }
+    }
+    extent
+}
+
+/// Fill every pixel of `region` with `px` (quire patch).
+fn fill_region_solid(region: &mut Region<'_>, px: [u8; 4]) {
+    let rows = region.tile_rows();
+    let areas = region.areas();
+    for y in rows {
+        let row = &mut *areas[usize::from(y)];
+        if px == [0; 4] {
+            row.fill(0);
+        } else if px[0] == px[1] && px[1] == px[2] && px[2] == px[3] {
+            row.fill(px[0]);
+        } else {
+            for p in row.as_chunks_mut::<4>().0 {
+                *p = px;
+            }
+        }
+    }
 }
 
 /// Fine rasterizer for processing strip rows at the pixel level.

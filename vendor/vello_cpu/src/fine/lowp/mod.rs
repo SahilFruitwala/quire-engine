@@ -49,6 +49,12 @@ impl<S: Simd> FineKernel<S> for U8Kernel {
         color.as_premul_rgba8().to_u8_array()
     }
 
+    #[inline]
+    fn solid_rgba8(color: PremulColor) -> Option<[u8; 4]> {
+        // `copy_solid` writes `extract_color` and `pack` copies u8 values unchanged.
+        Some(color.as_premul_rgba8().to_u8_array())
+    }
+
     /// Applies a filter effect to a rendered layer.
     ///
     /// Delegates to the u8-specific filter implementation.
