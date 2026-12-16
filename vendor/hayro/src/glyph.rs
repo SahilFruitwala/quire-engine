@@ -173,7 +173,7 @@ impl Renderer<'_> {
 
     fn begin_fill_run(&mut self, props: &DrawProps<'_>, bbox: Rect) -> Option<BezPath> {
         self.ctx.set_fill_rule(convert_fill_rule(FillRule::NonZero));
-        self.apply_draw_props(props);
+        self.apply_draw_props(props, None);
 
         let clip_path = self.set_paint(&props.paint, || bbox, false);
         if let Some(clip_path) = clip_path.as_ref() {
@@ -189,7 +189,7 @@ impl Renderer<'_> {
         stroke_props: &StrokeProps,
         bbox: Rect,
     ) -> Option<BezPath> {
-        self.apply_draw_props(props);
+        self.apply_draw_props(props, None);
         self.set_stroke_properties(stroke_props, true);
 
         let clip_path = self.set_paint(&props.paint, || bbox, true);

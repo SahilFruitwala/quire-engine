@@ -57,12 +57,15 @@ impl Renderer<'_> {
         stroke_props: &StrokeProps,
         is_text: bool,
     ) {
-        self.apply_draw_props(&props);
+        // The stroke width depends on the transform, so it is set before the draw props are.
+        self.ctx.set_transform(props.transform);
         self.set_stroke_properties(stroke_props, is_text);
 
+        // Joins reach at most `miter_limit` (or sqrt(2) for square caps) half widths beyond the path.
         let stroke = self.ctx.stroke();
         let extent = stroke.width / 2.0 * stroke.miter_limit.max(SQRT_2);
         let bbox = path.control_box().inflate(extent, extent);
+        self.apply_draw_props(&props, Some(bbox));
         if self.misses_target(props.transform.transform_rect_bbox(bbox)) {
             return;
         }
@@ -84,7 +87,7 @@ impl Renderer<'_> {
 
     pub(super) fn fill_path(&mut self, path: &BezPath, props: DrawProps<'_>, fill_rule: FillRule) {
         self.ctx.set_fill_rule(convert_fill_rule(fill_rule));
-        self.apply_draw_props(&props);
+        self.apply_draw_props(&props, Some(path.control_box()));
 
         let clip_path = self.set_paint(&props.paint, || path.bounding_box(), false);
         if let Some(clip_path) = clip_path.as_ref() {
@@ -128,7 +131,7 @@ impl Renderer<'_> {
         match draw_mode {
             DrawMode::Fill(fill_rule) => {
                 self.ctx.set_fill_rule(convert_fill_rule(*fill_rule));
-                self.apply_draw_props(&props);
+                self.apply_draw_props(&props, Some(rect.abs()));
 
                 let clip_path = self.set_paint(&props.paint, || *rect, false);
                 if let Some(clip_path) = clip_path.as_ref() {

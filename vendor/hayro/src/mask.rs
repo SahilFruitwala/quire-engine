@@ -7,19 +7,23 @@ use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::geometry::RectU16;
 use vello_cpu::{Mask, Pixmap, RenderSettings};
 
-impl Renderer<'_> {
-    pub(super) fn apply_soft_mask(&mut self, mask: Option<&SoftMask<'_>>) {
-        let settings = *self.ctx.render_settings();
-        let global = self.global;
-        let mask = mask.map(|m| {
-            let width = self.ctx.width();
-            let height = self.ctx.height();
+/// The soft masks computed for one mask group (and transfer function etc., see
+/// [`SoftMask::cache_key`]) on one page.
+#[derive(Default)]
+pub(crate) struct SoftMaskEntry {
+    /// The mask, computed for every pixel the mask group can touch.
+    full: Option<Mask>,
+    /// The mask, computed only for the pixels in the window. Outside of it, its values are
+    /// arbitrary. It may only be used for draws that touch nothing outside of the window.
+    cropped: Option<(RectU16, Mask)>,
+}
 
-            self.soft_mask_cache
-                .entry(m.cache_key())
-                .or_insert_with(|| draw_soft_mask(m, settings, width, height, global))
-                .clone()
-        });
+impl Renderer<'_> {
+    /// Set the soft mask for the following draw. `draw_bbox` is a device-space box that contains
+    /// every pixel the draw can touch (an anti-aliased edge may still reach into the pixel next to
+    /// it), or `None` if that is not known.
+    pub(super) fn apply_soft_mask(&mut self, mask: Option<&SoftMask<'_>>, draw_bbox: Option<Rect>) {
+        let mask = mask.map(|m| self.soft_mask(m, draw_bbox));
 
         if let Some(mask) = mask {
             self.ctx.set_mask(mask);
@@ -28,30 +32,74 @@ impl Renderer<'_> {
         }
     }
 
+    /// The mask for a draw that touches no pixel outside of `draw_bbox`.
+    ///
+    /// Computing a mask costs about the same for every pixel of its window, and the group of a soft
+    /// mask often spans the whole page while the draw it masks is small. So the mask is computed
+    /// only for the window the draw can touch, if it is smaller than the group's. Outside of that
+    /// window the mask values are wrong, but the draw has no coverage there, so it does not matter
+    /// what it is multiplied with. The mask is cached with its window, and a draw outside of the
+    /// window of the cached mask gets the full mask instead (computed once, then cached), so a
+    /// mask shared by many draws costs at most one cropped and one full computation.
+    fn soft_mask(&mut self, m: &SoftMask<'_>, draw_bbox: Option<Rect>) -> Mask {
+        let settings = *self.ctx.render_settings();
+        let global = self.global;
+        let (width, height) = (self.ctx.width(), self.ctx.height());
+        let group_window = pixel_window(m.bounding_box(), width, height);
+        let crop = draw_bbox
+            // One more pixel of margin than the group's window has, for curve flattening and stroke
+            // expansion tolerances.
+            .map(|bbox| pixel_window(bbox.inflate(1.0, 1.0), width, height))
+            .map(|draw_window| intersect_window(group_window, draw_window))
+            .filter(|crop| *crop != group_window);
+
+        let entry = self.soft_mask_cache.entry(m.cache_key()).or_default();
+        if let Some(full) = &entry.full {
+            return full.clone();
+        }
+
+        if let Some(crop) = crop {
+            match &entry.cropped {
+                Some((window, mask)) if contains_window(*window, crop) => return mask.clone(),
+                Some(_) => {}
+                None => {
+                    let mask =
+                        draw_soft_mask(m, settings, width, height, global, crop, group_window);
+                    entry.cropped = Some((crop, mask.clone()));
+                    return mask;
+                }
+            }
+        }
+
+        let mask = draw_soft_mask(
+            m,
+            settings,
+            width,
+            height,
+            global,
+            group_window,
+            group_window,
+        );
+        entry.full = Some(mask.clone());
+        entry.cropped = None;
+        mask
+    }
+
     pub(super) fn push_transparency_group(
         &mut self,
         opacity: f32,
         mask: Option<SoftMask<'_>>,
         blend_mode: BlendMode,
     ) {
-        let settings = *self.ctx.render_settings();
-        let global = self.global;
         self.layer_depth += 1;
         self.note_blend_mode(blend_mode);
+        // What the group draws is not known yet, so its mask is computed in full.
+        let mask = mask.map(|m| self.soft_mask(&m, None));
         self.ctx.push_layer(
             None,
             Some(convert_blend_mode(blend_mode)),
             Some(opacity),
-            // TODO: Deduplicate
-            mask.map(|m| {
-                let width = self.ctx.width();
-                let height = self.ctx.height();
-
-                self.soft_mask_cache
-                    .entry(m.cache_key())
-                    .or_insert_with(|| draw_soft_mask(&m, settings, width, height, global))
-                    .clone()
-            }),
+            mask,
             None,
         );
     }
@@ -68,6 +116,8 @@ fn draw_soft_mask(
     width: u16,
     height: u16,
     global: &GlobalState,
+    window: RectU16,
+    group_window: RectU16,
 ) -> Mask {
     let mut ctx = vello_cpu::RenderContext::new_with(width, height, derive_settings(&settings));
     ctx.set_aliasing_threshold(global.aliasing_threshold);
@@ -94,19 +144,30 @@ fn draw_soft_mask(
 
     renderer.ctx.flush();
 
-    // Everything the mask group draws is clipped to its bounding box. Outside of it, every pixel
-    // is either transparent or the background color. So only a window around the box is rendered
-    // (the scene itself keeps its size and coordinates, only the part of it that is copied into
-    // the pixmap is cropped) and converted to mask values. That is a lot cheaper than doing so for
-    // the whole page, as the conversion costs more than rendering a simple mask.
-    let window = pixel_window(mask.bounding_box(), width, height);
+    // Only the pixels in `window` are rendered (the scene itself keeps its size and coordinates,
+    // only the part of it that is copied into the pixmap is cropped) and converted to mask values.
+    // That is a lot cheaper than doing so for the whole page, as the conversion costs more than
+    // rendering a simple mask.
+    //
+    // Everything the mask group draws is clipped to its bounding box, so outside of
+    // `group_window` every pixel is either transparent or the background color, which is then used
+    // for the rest of the mask. `window` is either `group_window` or cropped further to a draw,
+    // and then the mask values in `group_window` but outside of `window` are never looked at.
     let mut pix = Pixmap::new(window.width(), window.height());
     let mut resources = vello_cpu::Resources::default();
     render_window(&renderer.ctx, &mut pix, window, &mut resources);
 
-    let outside = outside_pixel(&pix, window, width, height);
+    let outside = outside_pixel(&pix, window, group_window, width, height);
     #[cfg(debug_assertions)]
-    assert_uniform_outside(&renderer.ctx, &pix, window, outside, &mut resources);
+    assert_window_matches(
+        &renderer.ctx,
+        &pix,
+        window,
+        group_window,
+        outside,
+        &mut resources,
+    );
+    let outside = outside.unwrap_or(PremulRgba8::from_u32(0));
 
     let transfer_lut = mask.transfer_function().map(|transfer_function| {
         let mut lut: [u8; 256] = std::array::from_fn(|i| i as u8);
@@ -167,45 +228,65 @@ fn pixel_window(bbox: Rect, width: u16, height: u16) -> RectU16 {
     }
 }
 
-/// A pixel that is outside of the bounding box the window was derived from, if the window is
-/// not the whole target.
+/// The color of the pixels outside of `group_window` (the window around the bounding box of the
+/// mask group), sampled from `pix`, the render of `window`, which is `group_window` or a part of
+/// it. `None` if it cannot be sampled, which is only the case if no pixel that can be drawn to is
+/// both outside of `group_window` and next to `window`, so the value is never looked at.
 ///
-/// A side of the window that is not on the border of the target is a margin of at least one pixel
-/// around the box, so the pixels along it are outside of the box.
-fn outside_pixel(pix: &Pixmap, window: RectU16, width: u16, height: u16) -> PremulRgba8 {
-    let corner = if window.x0 > 0 || window.y0 > 0 || window.width() == 1 && window.height() == 1 {
+/// A side of `group_window` that is not on the border of the target is a margin of at least one
+/// pixel around the box, so the pixels along it are outside of the box. If a draw reaches beyond
+/// such a side, the window cropped to the draw ends at that side too, so it has such pixels.
+fn outside_pixel(
+    pix: &Pixmap,
+    window: RectU16,
+    group_window: RectU16,
+    width: u16,
+    height: u16,
+) -> Option<PremulRgba8> {
+    let (last_x, last_y) = (window.width() - 1, window.height() - 1);
+    let corner = if window == group_window && window.width() == 1 && window.height() == 1 {
+        // The box lies outside of the target, see `pixel_window`.
         Some((0, 0))
-    } else if window.x1 < width {
-        Some((window.width() - 1, 0))
-    } else if window.y1 < height {
-        Some((0, window.height() - 1))
+    } else if window.x0 == group_window.x0 && group_window.x0 > 0
+        || window.y0 == group_window.y0 && group_window.y0 > 0
+    {
+        Some((0, 0))
+    } else if window.x1 == group_window.x1 && group_window.x1 < width {
+        Some((last_x, 0))
+    } else if window.y1 == group_window.y1 && group_window.y1 < height {
+        Some((0, last_y))
     } else {
         None
     };
 
-    corner.map_or(PremulRgba8::from_u32(0), |(x, y)| pix.sample(x, y))
+    corner.map(|(x, y)| pix.sample(x, y))
 }
 
-/// In debug builds, check the assumptions the window relies on by rendering the whole scene.
+/// In debug builds, check the assumptions the window relies on by rendering the whole scene: the
+/// pixels in `window` are the same as in a render of the whole scene, and if `outside` is given,
+/// every pixel outside of `group_window` is that color.
 #[cfg(debug_assertions)]
-fn assert_uniform_outside(
+fn assert_window_matches(
     ctx: &vello_cpu::RenderContext,
     window_pix: &Pixmap,
     window: RectU16,
-    outside: PremulRgba8,
+    group_window: RectU16,
+    outside: Option<PremulRgba8>,
     resources: &mut vello_cpu::Resources,
 ) {
     let full = RectU16::new(0, 0, ctx.width(), ctx.height());
     let mut pix = Pixmap::new(full.width(), full.height());
     render_window(ctx, &mut pix, full, resources);
+    let contains =
+        |w: RectU16, x: u16, y: u16| (w.x0..w.x1).contains(&x) && (w.y0..w.y1).contains(&y);
     for y in 0..pix.height() {
         for x in 0..pix.width() {
-            let in_window =
-                (window.x0..window.x1).contains(&x) && (window.y0..window.y1).contains(&y);
-            let expected = if in_window {
+            let expected = if contains(window, x, y) {
                 window_pix.sample(x - window.x0, y - window.y0)
-            } else {
+            } else if let Some(outside) = outside.filter(|_| !contains(group_window, x, y)) {
                 outside
+            } else {
+                continue;
             };
             assert_eq!(
                 pix.sample(x, y),
@@ -214,4 +295,29 @@ fn assert_uniform_outside(
             );
         }
     }
+}
+
+/// The pixels in both windows. If there are none, a single pixel of `outer` (the draw does not
+/// touch any pixel of the mask group then, so its mask values do not matter).
+fn intersect_window(outer: RectU16, inner: RectU16) -> RectU16 {
+    let window = RectU16::new(
+        outer.x0.max(inner.x0),
+        outer.y0.max(inner.y0),
+        outer.x1.min(inner.x1),
+        outer.y1.min(inner.y1),
+    );
+    if window.x0 < window.x1 && window.y0 < window.y1 {
+        window
+    } else {
+        RectU16::new(
+            outer.x0,
+            outer.y0,
+            outer.x0 + outer.width().min(1),
+            outer.y0 + outer.height().min(1),
+        )
+    }
+}
+
+fn contains_window(outer: RectU16, inner: RectU16) -> bool {
+    outer.x0 <= inner.x0 && outer.y0 <= inner.y0 && inner.x1 <= outer.x1 && inner.y1 <= outer.y1
 }

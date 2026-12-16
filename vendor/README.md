@@ -76,7 +76,7 @@ and Type3 fonts" below.
 
 ## hayro 0.10.0 (`vendor/hayro`)
 
-Only `src/mask.rs` changed.
+`src/mask.rs` changed (and, for the crop below, the callers of `apply_soft_mask`).
 
 1. **Soft masks are rendered and converted for their bounding box only.** `draw_soft_mask` keeps
    the scene at page size and in page coordinates (so all geometry, and therefore every
@@ -93,6 +93,40 @@ Only `src/mask.rs` changed.
 
 Upstream PR text: "Only render and convert the bounding box of a soft mask. A page-sized pixmap
 was allocated, rendered and converted to luminance for every soft mask, even for tiny masks."
+
+### Soft masks cropped to the masked draw (`mask.rs`, `lib.rs`, `path.rs`, `image.rs`, `glyph.rs`)
+
+Why: a mask group usually has the page as its `/BBox`, while the object it masks is small. A page
+with 40 objects of 100 x 80 pt, each with its own soft mask, took 186 ms at 150 dpi (MuPDF: 12 ms),
+nearly all of it computing 40 page-sized masks.
+
+1. `apply_soft_mask` takes the device-space box of the draw it is set for, and the mask is
+   rendered and converted only for the window around the group's box intersected with the window
+   around the draw's box (rounded outward, one pixel more margin than the group window). The boxes:
+   fills, the path's control box; strokes, the control box inflated by
+   `width / 2 * max(miter_limit, sqrt 2)` (the bound that was already used to skip off-page
+   strokes); images, the image rectangle inflated by 3 image pixels and then 5 device pixels (the
+   interpolation padding of 2 pixels, possibly of a downsampled copy). Glyph runs and
+   transparency groups pass no box and get the mask as before.
+2. Inside the window every mask value is computed exactly as before (same scene, only the copied
+   window shrinks). Outside of it, inside the group's window, the values are wrong, but the draw has
+   no coverage there and a zero-coverage pixel is left unchanged whatever the mask value. Outside of
+   the group's window the mask still has the backdrop value (which is not zero for a luminosity mask
+   with `/BC`): if the draw reaches past a side of the group window, the cropped window ends at that
+   side too, so the backdrop is sampled from its margin pixels as before.
+3. Cache: `soft_mask_cache` keeps per mask key at most one cropped mask, with its window, and one
+   full mask. A draw whose window lies inside the cached cropped window reuses it; any other draw
+   computes the full mask, which is then used for every later draw. So a mask shared by many draws
+   costs at most one cropped and one full computation.
+4. The debug check (`assert_window_matches`, was `assert_uniform_outside`) still renders the whole
+   page for every mask and asserts that the window matches it and, where the backdrop is used, that
+   every pixel outside the group's window equals it.
+
+`tests/soft_mask_crop.rs` pins the output of 18 kinds of masked objects through 7 masks (and of
+all of them through one shared mask) to hashes recorded before this change.
+
+Upstream PR text: "Render a soft mask only for the pixels the masked draw can touch. The mask group
+often spans the page while the masked object is small."
 
 ## Why: text pages (render at 150 dpi, performance-spec)
 

@@ -418,11 +418,21 @@ impl Renderer<'_> {
         props: ImageDrawProps<'a>,
     ) {
         let local = Rect::new(0.0, 0.0, image.width() as f64, image.height() as f64);
-        if self.misses_target(props.transform.transform_rect_bbox(local)) {
+        let device_bbox = props.transform.transform_rect_bbox(local);
+        if self.misses_target(device_bbox) {
             return;
         }
 
-        self.apply_image_props(&props);
+        // Every masked paint of the image fills its rectangle, extended by the two pixels of
+        // transparent padding `draw_image` adds for interpolation (and an alpha mask of another
+        // size is only composited `DestIn` onto that). The pixels are either those of the image
+        // (covered by padding the local box) or, if it was downsampled, at most a device pixel per
+        // axis (covered by padding the device box by two pixels per axis on both axes).
+        let masked_bbox = props
+            .transform
+            .transform_rect_bbox(local.inflate(3.0, 3.0))
+            .inflate(5.0, 5.0);
+        self.apply_image_props(&props, Some(masked_bbox));
         let mut transform = props.transform;
         self.ctx.set_paint_transform(Affine::IDENTITY);
         self.ctx.set_aliasing_threshold(Some(1));
