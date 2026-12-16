@@ -50,6 +50,68 @@ impl Cache {
     }
 }
 
+/// The decoded data of a stream, either borrowed from the file or shared from a
+/// [`DecodedStreamCache`].
+pub(crate) enum DecodedData<'a> {
+    Borrowed(&'a [u8]),
+    Shared(Arc<[u8]>),
+}
+
+impl AsRef<[u8]> for DecodedData<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Shared(s) => s,
+        }
+    }
+}
+
+/// Decoded streams that are drawn many times, such as Type3 glyph procedures (`CharProcs`), which
+/// are otherwise inflated again for every glyph drawn.
+///
+/// Keyed by [`Stream::cache_key`], so, like [`Cache`], it is only valid within one document.
+/// Only data that decoding had to allocate is kept: unfiltered streams are borrowed from the file
+/// anyway. A stream larger than [`Self::MAX_ENTRY`], or one that would take the total past
+/// [`Self::MAX_TOTAL`], is decoded every time, as without the cache. Failures are remembered.
+#[derive(Clone, Default)]
+pub(crate) struct DecodedStreamCache(Arc<Mutex<DecodedStreams>>);
+
+#[derive(Default)]
+struct DecodedStreams {
+    map: FxHashMap<u128, Option<Arc<[u8]>>>,
+    bytes: usize,
+}
+
+impl DecodedStreamCache {
+    const MAX_ENTRY: usize = 1 << 20;
+    const MAX_TOTAL: usize = 32 << 20;
+
+    pub(crate) fn get_or_decode<'a>(&self, stream: &Stream<'a>) -> Option<DecodedData<'a>> {
+        let key = stream.cache_key();
+        if let Some(hit) = self.0.lock().unwrap().map.get(&key) {
+            return hit.clone().map(DecodedData::Shared);
+        }
+
+        // Decode without holding the lock.
+        let decoded = match stream.decoded_data() {
+            Ok(std::borrow::Cow::Borrowed(b)) => return Some(DecodedData::Borrowed(b)),
+            Ok(std::borrow::Cow::Owned(v)) => Some(Arc::<[u8]>::from(v)),
+            Err(_) => None,
+        };
+
+        let mut locked = self.0.lock().unwrap();
+        let len = decoded.as_ref().map_or(0, |d| d.len());
+        if len <= Self::MAX_ENTRY
+            && locked.bytes + len <= Self::MAX_TOTAL
+            && locked.map.insert(key, decoded.clone()).is_none()
+        {
+            locked.bytes += len;
+        }
+
+        decoded.map(DecodedData::Shared)
+    }
+}
+
 /// A trait for objects that can generate a unique cache key.
 pub trait CacheKey {
     /// Returns the cache key for this object.

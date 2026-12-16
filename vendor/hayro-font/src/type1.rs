@@ -6,6 +6,7 @@ use crate::{
     Encoding, FallbackFontQuery, glyph_name_to_unicode, normalized_glyph_name, read_to_unicode,
 };
 use crate::{FontLoader, ProgramLoader};
+use core::sync::atomic::{AtomicU32, Ordering};
 use hayro_cmap::{BfString, CMap};
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Stream;
@@ -120,7 +121,15 @@ struct EmbeddedKind {
     missing_width: f32,
     encodings: FxHashMap<u8, String>,
     standard_font: Option<StandardFont>,
+    /// `map_code` results by code, or `UNMAPPED`. Mapping by name (`glyph_by_name`) is a lookup
+    /// in the program's glyph names and is otherwise repeated for every glyph drawn. The result
+    /// depends only on this font dictionary's encoding and its program, both fixed at creation,
+    /// so racing threads can only store the same value; atomics keep the font `Sync`.
+    code_to_glyph: [AtomicU32; 256],
 }
+
+/// A `code_to_glyph` entry not yet mapped. A glyph with this ID is simply mapped every time.
+const UNMAPPED: u32 = u32::MAX;
 
 impl EmbeddedKind {
     fn new(dict: &Dict<'_>, loader: &FontLoader<'_>) -> Option<Self> {
@@ -141,6 +150,7 @@ impl EmbeddedKind {
             missing_width,
             encodings,
             standard_font,
+            code_to_glyph: core::array::from_fn(|_| AtomicU32::new(UNMAPPED)),
         })
     }
 
@@ -151,6 +161,17 @@ impl EmbeddedKind {
     }
 
     fn map_code(&self, code: u8) -> GlyphId {
+        let slot = &self.code_to_glyph[usize::from(code)];
+        let cached = slot.load(Ordering::Relaxed);
+        if cached != UNMAPPED {
+            return GlyphId::new(cached);
+        }
+        let glyph = self.map_code_uncached(code);
+        slot.store(glyph.to_u32(), Ordering::Relaxed);
+        glyph
+    }
+
+    fn map_code_uncached(&self, code: u8) -> GlyphId {
         if let Some(entry) = self.encodings.get(&code) {
             self.glyph_by_name(entry)
         } else {

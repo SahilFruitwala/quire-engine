@@ -67,7 +67,8 @@ version) and add `Mask::from_pixmap_window` for masks of which only a part was r
 
 ## hayro-interpret 0.10.0 (`vendor/hayro-interpret`)
 
-Only `src/x_object/soft_mask.rs` changed.
+`src/x_object/soft_mask.rs` changed for soft masks; for Type3 fonts see "Why: embedded Type1, CFF
+and Type3 fonts" below.
 
 1. **`SoftMask::bounding_box()`** (new, additive). The device space bounding box of the mask
    group (`root transform * group matrix * /BBox`), i.e. the box the group's content is clipped
@@ -186,6 +187,39 @@ Only `src/fine/common/image.rs` changed.
 
 Upstream PR text: "Copy pixels directly in the plain nearest-neighbor image painter when the image
 is drawn unscaled at a whole-pixel offset (bit-identical)."
+
+## Why: embedded Type1, CFF and Type3 fonts (render, performance-spec)
+
+Profiles of pages set in embedded fonts showed per-glyph work that only depends on the font:
+Type3 glyph procedures were inflated again for every glyph drawn, and Type1/CFF fonts looked up
+the glyph of a code by name (`glyph_by_name`, a name lookup and on a miss a second one with the
+normalized name) for every glyph drawn. Both are now cached; the cached values are exactly the
+values computed before, so output is byte-identical. `tests/font_caches.rs` holds hashes recorded
+before these changes, for fonts that share a program or CharProcs across font dictionaries with
+different encodings and Differences, codes mapped to the same or to missing glyphs, and a CharProc
+that does not decode. Type3 glyphs are still interpreted every time they are drawn; caching them
+as bitmaps would change pixels.
+
+1. **hayro-font, `src/type1.rs`: code-to-glyph memo.** `EmbeddedKind::map_code` keeps its result
+   per code in a 256-entry table of `AtomicU32` (`u32::MAX` means not mapped yet). The table
+   belongs to one font dictionary (not to the shared font program), whose encoding, Differences
+   and program are fixed when it is created, so a code always maps to the same glyph. Racing
+   threads can only store the same value, so `Relaxed` is enough and the font stays `Sync`; WASM
+   without threads compiles the atomics to plain loads and stores. 1 KiB per embedded Type1/CFF
+   font. On embedded Type1/CFF text pages in WASM this took 8% to 12% off at 150 dpi and 14% to 19%
+   at 72 dpi (interleaved A/B, same pages before and after).
+2. **hayro-interpret, `src/cache.rs`, `src/context.rs`, `src/font/type3.rs`: decoded CharProcs.**
+   `InterpreterCache` (one per document, shared by all pages and threads through an
+   `Arc<Mutex<..>>`) has a `DecodedStreamCache`, keyed by the stream's `cache_key` (its object
+   number, so shared CharProcs and fonts shared by pages are decoded once). `render_glyph` takes
+   the glyph program from it. Only data that decoding allocated is kept (an unfiltered stream is
+   still borrowed from the file); decode failures are remembered as failures. Memory is bounded:
+   a stream decoding to more than 1 MiB, or one that would take the document's total past
+   32 MiB, is decoded each time as before. The lock is not held while decoding. On Type3 text pages in WASM this
+   took 30% to 39% off at 150 dpi and 33% to 46% at 72 dpi.
+
+Upstream PR text: "Cache the glyph of each code of embedded Type1/CFF fonts, and the decoded
+CharProcs of Type3 fonts, instead of looking up / inflating them for every glyph drawn."
 
 ## Not done, upstream opportunity
 

@@ -34,7 +34,8 @@ pub(crate) fn render_glyph<'a>(
     state.text_state = TextState::default();
 
     let program = glyph.glyph.program()?;
-    let decoded = program.decoded_data().ok()?;
+    // Shared by every draw of this glyph in the document, so it is inflated once.
+    let decoded = glyph.cache.decoded_streams.get_or_decode(&program)?;
     let iter = TypedIter::new(decoded.as_ref());
 
     let is_shape_glyph = {

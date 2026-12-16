@@ -1,4 +1,4 @@
-use crate::cache::{Cache, CacheKey};
+use crate::cache::{Cache, CacheKey, DecodedStreamCache};
 use crate::color::{Color, ColorSpace};
 use crate::convert::convert_transform;
 use crate::font::{FontCache, PositionedGlyph, StandardFont};
@@ -29,6 +29,7 @@ pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
 pub struct InterpreterCache<'a> {
     pub(crate) font_cache: FontCache<'a>,
     pub(crate) object_cache: Cache,
+    pub(crate) decoded_streams: DecodedStreamCache,
 }
 
 impl<'a> Default for InterpreterCache<'a> {
@@ -43,6 +44,7 @@ impl<'a> InterpreterCache<'a> {
         Self {
             font_cache: FontCache::new(),
             object_cache: Cache::new(),
+            decoded_streams: DecodedStreamCache::default(),
         }
     }
 }
