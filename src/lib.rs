@@ -628,7 +628,6 @@ impl Document {
     }
 }
 
-/// Read a page's `/UserUnit` scale factor (default `1.0` per PDF 1.6+).
 /// Pixel count for a page extent of `points` (already rotated) at `dpi`.
 ///
 /// Computed in f64 as `points * user_unit * dpi / 72` (multiply before dividing, so exact products
@@ -644,6 +643,7 @@ pub(crate) fn pixel_extent(points: f32, user_unit: f32, dpi: f32) -> u32 {
     (exact + 1e-6 * exact.max(1.0)).floor() as u32
 }
 
+/// Read a page's `/UserUnit` scale factor (default `1.0` per PDF 1.6+).
 pub(crate) fn page_user_unit(page: &hayro::hayro_syntax::page::Page<'_>) -> f32 {
     page.raw()
         .get::<f32>(b"UserUnit")

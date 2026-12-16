@@ -2,10 +2,13 @@
 //! byte for byte, including when the buffer holds stale pixels from an earlier render.
 
 use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_syntax::Pdf;
+use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::peniko::ImageAlphaType;
-use hayro::{PixmapSettings, RenderCache, RenderSettings};
+use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
+use hayro::{RenderCache, RenderSettings};
 use quire_engine::Document;
 use std::sync::Arc;
 
@@ -70,23 +73,38 @@ fn two_page_pdf() -> Vec<u8> {
     pdf
 }
 
-/// The pre-change render path: fresh pixmap, white background, unpremultiplied copy-out.
-fn reference_render(data: &[u8], page: usize, dpi: f32) -> (u32, u32, Vec<u8>) {
+/// The pre-change render path: `hayro::render` step by step (fresh pixmap, white background,
+/// unpremultiplied copy-out), at the pixel size `render_size` reports. `hayro::render` itself floors
+/// an `f32` product, which can lose a pixel on exact sizes (250pt at 36 dpi gives 124, not 125).
+fn reference_render(data: &[u8], page_index: usize, dpi: f32) -> (u32, u32, Vec<u8>) {
+    let (w, h) = Document::open(data.to_vec(), None)
+        .expect("open")
+        .render_size(page_index, dpi)
+        .expect("render_size");
     let pdf = Pdf::new(Arc::new(data.to_vec())).expect("parse");
-    let page = &pdf.pages()[page];
-    let scale = dpi / 72.0;
-    let pixmap = hayro::render(
+    let page = &pdf.pages()[page_index];
+    let scale = f64::from(dpi / 72.0);
+    let mut ctx = RenderContext::new(w as u16, h as u16);
+    let transform =
+        Affine::scale_non_uniform(scale, scale) * page.initial_transform(true).to_kurbo();
+    hayro::render_into(
         page,
         &RenderCache::new(),
         &InterpreterSettings::default(),
         &RenderSettings::default(),
-        &PixmapSettings {
-            x_scale: scale,
-            y_scale: scale,
-            bg_color: WHITE,
+        &mut ctx,
+        transform,
+    );
+    ctx.flush();
+    let mut pixmap = Pixmap::new(ctx.width(), ctx.height());
+    ctx.render_with(
+        &mut pixmap,
+        &mut Resources::default(),
+        RasterizerSettings {
+            target_init: TargetInit::Clear(WHITE),
+            ..Default::default()
         },
     );
-    let (w, h) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
     (w, h, pixmap.take_rgba8(ImageAlphaType::Alpha))
 }
 
