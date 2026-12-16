@@ -526,6 +526,14 @@ export class EngineDocument {
     }
   }
 
+  /**
+   * Inspect digital signature fields (`/FT /Sig`) in the document.
+   * @returns {Array<{ fieldName: string, signed: boolean, filter: string | null, subFilter: string | null, signerName: string | null, reason: string | null, location: string | null, signingTime: string | null, byteRange: [number, number, number, number] | null, coversWholeDocument: boolean, contentsLen: number }>}
+   */
+  signatures() {
+    return JSON.parse(this.#assertOpen().signaturesJson());
+  }
+
   /** Release WASM memory owned by this document. */
   free() {
     if (this.#handle) {

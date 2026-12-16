@@ -544,6 +544,11 @@ impl WasmDocument {
             .encrypt(&opts, SaveOptions { compress })
             .map_err(to_js_err)
     }
+
+    #[wasm_bindgen(js_name = signaturesJson)]
+    pub fn signatures_json(&self) -> String {
+        crate::signatures::signatures_to_json(&self.inner.signatures())
+    }
 }
 
 /// Multi-document merge builder so JS can merge arbitrary documents without re-parsing.

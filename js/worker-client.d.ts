@@ -17,6 +17,7 @@ import type {
   RenderedPage,
   SaveOptions,
   SearchMatch,
+  SignatureInfo,
   TextItem,
   TextStamp,
 } from "./index.d.ts";
@@ -54,6 +55,7 @@ export interface WorkerDocumentHandle {
   addAttachment(name: string, data: Uint8Array | ArrayBuffer, options?: AddAttachmentOptions): Promise<Uint8Array>;
   removeAttachment(name: string, options?: SaveOptions): Promise<Uint8Array>;
   encrypt(encryptOptions: EncryptOptions, options?: SaveOptions): Promise<Uint8Array>;
+  signatures(): Promise<SignatureInfo[]>;
   free(): Promise<void>;
 }
 

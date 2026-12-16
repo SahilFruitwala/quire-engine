@@ -9,6 +9,7 @@ pub mod forms;
 pub mod labels;
 pub mod ops;
 pub mod redact;
+pub mod signatures;
 pub mod text;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
@@ -31,6 +32,7 @@ pub use encrypt::{EncryptOptions, Permissions};
 pub use forms::FormField;
 pub use labels::{PageLabelRange, PageLabelStyle};
 pub use ops::{Metadata, OutlineItem, SaveOptions, SearchMatch};
+pub use signatures::SignatureInfo;
 pub use text::TextItem;
 
 /// Maximum rendered dimension in pixels per axis to prevent OOM in WASM linear memory.
@@ -99,18 +101,20 @@ impl std::error::Error for EngineError {}
 /// An opened PDF document backed by `hayro`.
 pub struct Document {
     pdf: Pdf,
+    byte_len: usize,
 }
 
 impl Document {
     /// Open a PDF from raw bytes, optionally supplying a user/owner password.
     pub fn open(data: Vec<u8>, password: Option<&str>) -> Result<Self, EngineError> {
+        let byte_len = data.len();
         let shared = Arc::new(data);
         let res = match password {
             Some(pw) => Pdf::new_with_password(shared, pw),
             None => Pdf::new(shared),
         };
         match res {
-            Ok(pdf) => Ok(Self { pdf }),
+            Ok(pdf) => Ok(Self { pdf, byte_len }),
             Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected)) => {
                 Err(EngineError::Password)
             }
@@ -409,6 +413,11 @@ impl Document {
     /// Remove a named embedded file attachment and return new PDF bytes.
     pub fn remove_attachment(&self, name: &str, opts: SaveOptions) -> Result<Vec<u8>, EngineError> {
         attachments::remove_attachment(self, name, opts)
+    }
+
+    /// Inspect digital signature fields (`/FT /Sig`) in the document.
+    pub fn signatures(&self) -> Vec<SignatureInfo> {
+        signatures::read_signatures(&self.pdf, self.byte_len)
     }
 
     pub(crate) fn pdf(&self) -> &Pdf {

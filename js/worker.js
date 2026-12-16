@@ -173,6 +173,10 @@ self.addEventListener("message", async (event) => {
         replyBytes(id, requireDoc(docId).encrypt(payload.encryptOptions, payload.options));
         break;
       }
+      case "signatures": {
+        self.postMessage({ id, ok: true, result: requireDoc(docId).signatures() });
+        break;
+      }
       case "free": {
         const doc = docs.get(docId);
         if (doc) {

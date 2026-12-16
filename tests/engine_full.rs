@@ -873,3 +873,35 @@ fn encrypt_aes128_user_and_owner_passwords() {
         1
     );
 }
+
+#[test]
+fn inspect_digital_signature_fields() {
+    let pdf = build_pdf_from_objects(
+        &[
+            b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] >> >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".to_vec(),
+            b"<< /FT /Sig /T (Signature1) /V 6 0 R >>".to_vec(),
+            b"<< /FT /Sig /T (UnsignedPlaceholder) >>".to_vec(),
+            b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /Name (Alice) /Reason (Approved) /Location (NYC) /M (D:20260101120000Z) /ByteRange [0 10 20 30] /Contents <DEADBEEF> >>".to_vec(),
+        ],
+        1,
+    );
+    let doc = Document::open(pdf, None).expect("open");
+    let sigs = doc.signatures();
+    assert_eq!(sigs.len(), 2);
+    assert_eq!(sigs[0].field_name, "Signature1");
+    assert!(sigs[0].signed);
+    assert_eq!(sigs[0].filter.as_deref(), Some("Adobe.PPKLite"));
+    assert_eq!(sigs[0].sub_filter.as_deref(), Some("adbe.pkcs7.detached"));
+    assert_eq!(sigs[0].signer_name.as_deref(), Some("Alice"));
+    assert_eq!(sigs[0].reason.as_deref(), Some("Approved"));
+    assert_eq!(sigs[0].location.as_deref(), Some("NYC"));
+    assert_eq!(sigs[0].byte_range, Some([0, 10, 20, 30]));
+    assert_eq!(sigs[0].contents_len, 4);
+    assert!(!sigs[0].covers_whole_document);
+
+    assert_eq!(sigs[1].field_name, "UnsignedPlaceholder");
+    assert!(!sigs[1].signed);
+    assert_eq!(sigs[1].contents_len, 0);
+}

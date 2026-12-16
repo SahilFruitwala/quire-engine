@@ -145,6 +145,20 @@ export interface EncryptOptions {
   permissions?: EncryptPermissions;
 }
 
+export interface SignatureInfo {
+  fieldName: string;
+  signed: boolean;
+  filter: string | null;
+  subFilter: string | null;
+  signerName: string | null;
+  reason: string | null;
+  location: string | null;
+  signingTime: string | null;
+  byteRange: [number, number, number, number] | null;
+  coversWholeDocument: boolean;
+  contentsLen: number;
+}
+
 export type MergeInput =
   | Uint8Array
   | ArrayBuffer
@@ -183,6 +197,7 @@ export declare class EngineDocument {
   addAttachment(name: string, data: Uint8Array | ArrayBuffer, options?: AddAttachmentOptions): Uint8Array;
   removeAttachment(name: string, options?: SaveOptions): Uint8Array;
   encrypt(encryptOptions: EncryptOptions, options?: SaveOptions): Uint8Array;
+  signatures(): SignatureInfo[];
   free(): void;
   [Symbol.dispose](): void;
 }
