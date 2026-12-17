@@ -168,7 +168,7 @@ impl Renderer<'_> {
                 alpha.data
             } else {
                 let resized_alpha = resize_image_data(
-                    &self.global.scaler,
+                    self.global.scaler(),
                     alpha.data,
                     img_width,
                     img_height,
@@ -199,7 +199,7 @@ impl Renderer<'_> {
                 luma.data
             } else {
                 let resized = resize_image_data(
-                    &self.global.scaler,
+                    self.global.scaler(),
                     luma.data,
                     img_width,
                     img_height,
@@ -236,7 +236,7 @@ impl Renderer<'_> {
             } else {
                 let resized = downscale_with_alpha::<1>(
                     self.global.level,
-                    &self.global.scaler,
+                    self.global.scaler(),
                     luma.data,
                     alpha.data,
                     img_width,
@@ -262,7 +262,7 @@ impl Renderer<'_> {
                 needs_premultiplication = false;
                 downscale_with_alpha::<3>(
                     self.global.level,
-                    &self.global.scaler,
+                    self.global.scaler(),
                     rgb.data,
                     alpha.data,
                     img_width,
@@ -272,7 +272,7 @@ impl Renderer<'_> {
                 )
             } else {
                 let resized = resize_image_data(
-                    &self.global.scaler,
+                    self.global.scaler(),
                     rgb.data,
                     img_width,
                     img_height,
@@ -335,7 +335,7 @@ impl Renderer<'_> {
 
                 needs_premultiplication = false;
                 let resized = resize_image_data(
-                    &self.global.scaler,
+                    self.global.scaler(),
                     rgba_data,
                     img_width,
                     img_height,

@@ -53,36 +53,58 @@ impl Renderer<'_> {
             .map(|draw_window| intersect_window(group_window, draw_window))
             .filter(|crop| *crop != group_window);
 
-        let entry = self.soft_mask_cache.entry(m.cache_key()).or_default();
-        if let Some(full) = &entry.full {
+        let entry = self.soft_mask_cache.get(&m.cache_key());
+        if let Some(full) = entry.and_then(|e| e.full.as_ref()) {
             return full.clone();
         }
 
-        if let Some(crop) = crop {
-            match &entry.cropped {
-                Some((window, mask)) if contains_window(*window, crop) => return mask.clone(),
-                Some(_) => {}
-                None => {
-                    let mask =
-                        draw_soft_mask(m, settings, width, height, global, crop, group_window);
-                    entry.cropped = Some((crop, mask.clone()));
-                    return mask;
-                }
-            }
+        if let Some(crop) = crop
+            && let Some((window, mask)) = entry.and_then(|e| e.cropped.as_ref())
+            && contains_window(*window, crop)
+        {
+            return mask.clone();
         }
 
-        let mask = draw_soft_mask(
-            m,
-            settings,
-            width,
-            height,
-            global,
-            group_window,
-            group_window,
-        );
-        entry.full = Some(mask.clone());
-        entry.cropped = None;
-        mask
+        let mut cached_ctx = self.mask_ctx.take();
+        let mut cached_res = self.mask_resources.take();
+        let has_cropped = entry.is_some_and(|e| e.cropped.is_some());
+
+        let result = if let Some(crop) = crop.filter(|_| !has_cropped) {
+            let mask = draw_soft_mask(
+                m,
+                settings,
+                width,
+                height,
+                global,
+                crop,
+                group_window,
+                &mut cached_ctx,
+                &mut cached_res,
+            );
+            let entry = self.soft_mask_cache.entry(m.cache_key()).or_default();
+            entry.cropped = Some((crop, mask.clone()));
+            mask
+        } else {
+            let mask = draw_soft_mask(
+                m,
+                settings,
+                width,
+                height,
+                global,
+                group_window,
+                group_window,
+                &mut cached_ctx,
+                &mut cached_res,
+            );
+            let entry = self.soft_mask_cache.entry(m.cache_key()).or_default();
+            entry.full = Some(mask.clone());
+            entry.cropped = None;
+            mask
+        };
+
+        self.mask_ctx = cached_ctx;
+        self.mask_resources = cached_res;
+        result
     }
 
     pub(super) fn push_transparency_group(
@@ -110,6 +132,7 @@ impl Renderer<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_soft_mask(
     mask: &SoftMask<'_>,
     settings: RenderSettings,
@@ -118,8 +141,16 @@ fn draw_soft_mask(
     global: &GlobalState,
     window: RectU16,
     group_window: RectU16,
+    cached_ctx: &mut Option<vello_cpu::RenderContext>,
+    cached_res: &mut Option<vello_cpu::Resources>,
 ) -> Mask {
-    let mut ctx = vello_cpu::RenderContext::new_with(width, height, derive_settings(&settings));
+    let mut ctx = match cached_ctx.take() {
+        Some(mut c) => {
+            c.reset_and_resize(width, height);
+            c
+        }
+        None => vello_cpu::RenderContext::new_with(width, height, derive_settings(&settings)),
+    };
     ctx.set_aliasing_threshold(global.aliasing_threshold);
     let mut renderer = Renderer::new(&mut ctx, global);
 
@@ -154,7 +185,7 @@ fn draw_soft_mask(
     // for the rest of the mask. `window` is either `group_window` or cropped further to a draw,
     // and then the mask values in `group_window` but outside of `window` are never looked at.
     let mut pix = Pixmap::new(window.width(), window.height());
-    let mut resources = vello_cpu::Resources::default();
+    let mut resources = cached_res.take().unwrap_or_default();
     render_window(&renderer.ctx, &mut pix, window, &mut resources);
 
     let outside = outside_pixel(&pix, window, group_window, width, height);
@@ -168,6 +199,8 @@ fn draw_soft_mask(
         &mut resources,
     );
     let outside = outside.unwrap_or(PremulRgba8::from_u32(0));
+    *cached_res = Some(resources);
+    *cached_ctx = Some(ctx);
 
     let transfer_lut = mask.transfer_function().map(|transfer_function| {
         let mut lut: [u8; 256] = std::array::from_fn(|i| i as u8);

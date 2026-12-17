@@ -90,11 +90,19 @@ impl<'a> Context<'a> {
         state: State<'a>,
         nesting_depth: u32,
     ) -> Self {
-        let ocg_state = {
+        let ocg_state = if xref.has_optional_content_groups() {
             let root_ref = xref.root_id();
-            xref.get::<Dict<'_>>(root_ref)
-                .map(|catalog| OcgState::from_catalog(&catalog))
+            let key = crate::util::hash128(&(root_ref, 0x4F43_4753_u64));
+            cache
+                .object_cache
+                .get_or_insert_with(key, || {
+                    xref.get::<Dict<'_>>(root_ref)
+                        .map(|catalog| OcgState::inactive_from_catalog(&catalog))
+                })
+                .map(OcgState::from_inactive)
                 .unwrap_or_default()
+        } else {
+            OcgState::default()
         };
 
         Self {

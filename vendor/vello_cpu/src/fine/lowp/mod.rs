@@ -303,26 +303,30 @@ impl<S: Simd> FineKernel<S> for U8Kernel {
     ) {
         let alpha_iter = alphas.map(|a| cast_slice::<u8, [u8; 8]>(a).iter().copied());
 
+        let steps = dest.len() / 32;
         let mask_iter = mask.map(|m| {
-            iter::from_fn(|| {
-                let sample = |x: u16, y: u16| {
-                    if x < m.width() && y < m.height() {
-                        m.sample(x, y)
-                    } else {
-                        255
+            // The mask values of 16 columns at a time, as 8 steps of two columns, if there are at
+            // least that many steps left. Otherwise (and at the edge of the mask) one step at a time.
+            let mut remaining = steps;
+            let mut block = [[0_u8; 8]; 8];
+            let mut next = 8;
+            iter::from_fn(move || {
+                if next == 8 && remaining >= 8 {
+                    if let Some(rows) = m.rows16(start_x, start_y) {
+                        block = transpose_mask_rows(simd, rows);
+                        next = 0;
+                        start_x += 16;
                     }
-                };
+                }
+                remaining = remaining.saturating_sub(1);
+                if next < 8 {
+                    next += 1;
+                    return Some(block[next - 1]);
+                }
 
-                let samples = [
-                    sample(start_x, start_y),
-                    sample(start_x, start_y + 1),
-                    sample(start_x, start_y + 2),
-                    sample(start_x, start_y + 3),
-                    sample(start_x + 1, start_y),
-                    sample(start_x + 1, start_y + 1),
-                    sample(start_x + 1, start_y + 2),
-                    sample(start_x + 1, start_y + 3),
-                ];
+                let c0 = m.column4(start_x, start_y, 255);
+                let c1 = m.column4(start_x + 1, start_y, 255);
+                let samples = [c0[0], c0[1], c0[2], c0[3], c1[0], c1[1], c1[2], c1[3]];
 
                 start_x += 2;
 
@@ -602,9 +606,9 @@ mod alpha_fill {
     //! This module handles compositing when each pixel has an additional mask value
     //! (e.g., from anti-aliasing or clip masks) that modulates the source alpha.
 
-    use crate::fine::lowp::compose::ComposeExt;
+    use crate::fine::lowp::compose::{self, ComposeExt};
     use crate::fine::lowp::{blend, expand_alphas};
-    use crate::peniko::{BlendMode, Mix};
+    use crate::peniko::{BlendMode, Compose, Mix};
     use fearless_simd_macros::simd;
     use vello_common::fearless_simd::*;
     use vello_common::util::{Div255Ext, narrow, widen};
@@ -619,10 +623,15 @@ mod alpha_fill {
         alphas: impl Iterator<Item = [u8; 8]>,
     ) {
         let default_mix = matches!(blend_mode.mix, Mix::Normal);
+        let src_over = matches!(blend_mode.compose, Compose::SrcOver);
 
         for ((next_bg, next_mask), next_src) in
             dest.as_chunks_mut::<32>().0.iter_mut().zip(alphas).zip(src)
         {
+            // A mask of zero leaves the background as it is: `(255 * bg + 255) >> 8 == bg`.
+            if u64::from_ne_bytes(next_mask) == 0 {
+                continue;
+            }
             let bg_v = u8x32::from_slice(simd, next_bg);
             let src_c = if default_mix {
                 next_src
@@ -631,7 +640,11 @@ mod alpha_fill {
             };
             let mask_v = u64x2::splat(simd, u64::from_ne_bytes(next_mask)).to_bytes();
             let masks = expand_alphas(simd, mask_v);
-            let res = blend_mode.compose(simd, src_c, bg_v, Some(masks));
+            let res = if src_over {
+                compose::src_over_masked(simd, src_c, bg_v, masks)
+            } else {
+                blend_mode.compose(simd, src_c, bg_v, Some(masks))
+            };
 
             res.store_slice(next_bg);
         }
@@ -759,6 +772,31 @@ fn tint_vector<S: Simd>(simd: S, tint: &Tint) -> u8x32<S> {
     let to_u8 = |v: f32| (v * 255.0 + 0.5) as u8;
     let color = u32::from_ne_bytes([to_u8(r), to_u8(g), to_u8(b), to_u8(a)]);
     u32x8::block_splat(u32x4::splat(simd, color)).to_bytes()
+}
+
+/// The mask values of 4 rows and 16 columns (one row per slice) as the 8 groups of two columns
+/// that [`Fine::blend`] consumes: the four rows of the first column, then the four of the second.
+#[inline(always)]
+fn transpose_mask_rows<S: Simd>(simd: S, rows: [&[u8; 16]; 4]) -> [[u8; 8]; 8] {
+    let [r0, r1, r2, r3] = rows.map(|row| u8x16::from_slice(simd, row));
+    let to_u16 = |v: u8x16<S>| u16x8::from_bytes(v);
+    // (row 0, row 1) of each column, and (row 2, row 3) of each column.
+    let (a_lo, a_hi) = (simd.zip_low_u8x16(r0, r1), simd.zip_high_u8x16(r0, r1));
+    let (b_lo, b_hi) = (simd.zip_low_u8x16(r2, r3), simd.zip_high_u8x16(r2, r3));
+    // All four rows of each column.
+    let parts = [
+        simd.zip_low_u16x8(to_u16(a_lo), to_u16(b_lo)),
+        simd.zip_high_u16x8(to_u16(a_lo), to_u16(b_lo)),
+        simd.zip_low_u16x8(to_u16(a_hi), to_u16(b_hi)),
+        simd.zip_high_u16x8(to_u16(a_hi), to_u16(b_hi)),
+    ];
+    let mut out = [[0_u8; 8]; 8];
+    for (part, out) in parts.into_iter().zip(out.as_chunks_mut::<2>().0) {
+        part.to_bytes().store_slice(cast_slice_mut::<[[u8; 8]; 2], u8>(
+            core::slice::from_mut(out),
+        ));
+    }
+    out
 }
 
 #[inline(always)]

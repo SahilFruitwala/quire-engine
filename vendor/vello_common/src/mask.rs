@@ -102,8 +102,16 @@ impl Mask {
             let dst = &mut data[(y0 + y) * width + x0..][..columns];
             convert_to_mask(level, src, dst, alpha_mask);
             if let Some(lut) = lut {
+                // Masks are mostly made of runs of one value, so look the value up only when it
+                // changes.
+                let mut last_in = dst.first().copied().unwrap_or(0);
+                let mut last_out = lut[usize::from(last_in)];
                 for value in dst {
-                    *value = lut[usize::from(*value)];
+                    if *value != last_in {
+                        last_in = *value;
+                        last_out = lut[usize::from(last_in)];
+                    }
+                    *value = last_out;
                 }
             }
         }
@@ -143,6 +151,71 @@ impl Mask {
     #[inline(always)]
     pub fn data(&self) -> &[u8] {
         &self.0.data
+    }
+
+    /// The values of the four pixels in column `x`, rows `y` to `y + 3`. Pixels outside of the
+    /// mask have the value `outside`.
+    #[inline(always)]
+    pub fn column4(&self, x: u16, y: u16, outside: u8) -> [u8; 4] {
+        let repr = &*self.0;
+        let (width, height) = (usize::from(repr.width), usize::from(repr.height));
+        let (x, y) = (usize::from(x), usize::from(y));
+        if x < width && y + 3 < height {
+            let base = y * width + x;
+            let data = &repr.data;
+            [
+                data[base],
+                data[base + width],
+                data[base + 2 * width],
+                data[base + 3 * width],
+            ]
+        } else {
+            let get = |dy: usize| {
+                if x < width && y + dy < height {
+                    repr.data[(y + dy) * width + x]
+                } else {
+                    outside
+                }
+            };
+            [get(0), get(1), get(2), get(3)]
+        }
+    }
+
+    /// The pixels of columns `x..x + 16` in rows `y` to `y + 3`, one slice per row, or `None` if
+    /// any of them is outside of the mask.
+    #[inline(always)]
+    pub fn rows16(&self, x: u16, y: u16) -> Option<[&[u8; 16]; 4]> {
+        let repr = &*self.0;
+        let (width, height) = (usize::from(repr.width), usize::from(repr.height));
+        let (x, y) = (usize::from(x), usize::from(y));
+        if x + 16 > width || y + 3 >= height {
+            return None;
+        }
+        let row = |r: usize| {
+            let at = (y + r) * width + x;
+            repr.data[at..at + 16].try_into().unwrap()
+        };
+        Some([row(0), row(1), row(2), row(3)])
+    }
+
+    /// The value shared by every pixel in columns `x..x + width`, rows `y` to `y + 3`, if they
+    /// all have the same one and lie inside of the mask.
+    #[inline]
+    pub fn uniform4(&self, x: u16, width: u16, y: u16) -> Option<u8> {
+        let repr = &*self.0;
+        let (mask_width, height) = (usize::from(repr.width), usize::from(repr.height));
+        let (x, width, y) = (usize::from(x), usize::from(width), usize::from(y));
+        if width == 0 || x + width > mask_width || y + 3 >= height {
+            return None;
+        }
+        let first = repr.data[y * mask_width + x];
+        for row in 0..4 {
+            let at = (y + row) * mask_width + x;
+            if repr.data[at..at + width].iter().any(|&v| v != first) {
+                return None;
+            }
+        }
+        Some(first)
     }
 
     /// Sample the value at a specific location.

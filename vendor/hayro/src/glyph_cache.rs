@@ -26,12 +26,34 @@ pub(crate) struct GlyphKey {
 
 pub(crate) struct CachedGlyph {
     /// The coverage of each pixel, one byte per pixel.
-    coverage: Mask,
-    x: i32,
-    y: i32,
+    pub(crate) coverage: Mask,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
     /// The pixels of `coverage` that are not transparent, as runs (quire patch, see
     /// `direct.rs`).
     pub(crate) runs: Vec<CoverageRun>,
+}
+
+impl CachedGlyph {
+    #[inline(always)]
+    pub(crate) fn width(&self) -> i32 {
+        i32::from(self.coverage.width())
+    }
+
+    #[inline(always)]
+    pub(crate) fn height(&self) -> i32 {
+        i32::from(self.coverage.height())
+    }
+
+    #[inline(always)]
+    pub(crate) fn coverage(&self) -> &Mask {
+        &self.coverage
+    }
+
+    #[inline(always)]
+    pub(crate) fn runs(&self) -> &[CoverageRun] {
+        &self.runs
+    }
 }
 
 /// Pixels `x..x + len` of row `y` of a glyph bitmap, all fully covered (`solid`) or all partly
@@ -144,14 +166,6 @@ impl PlacedGlyph {
         self.y + self.height()
     }
 
-    pub(crate) fn coverage(&self) -> &Mask {
-        &self.cached.coverage
-    }
-
-    pub(crate) fn runs(&self) -> &[CoverageRun] {
-        &self.cached.runs
-    }
-
     pub(crate) fn cached_coverage(&self) -> Mask {
         self.cached.coverage.clone()
     }
@@ -173,6 +187,10 @@ const MAX_BATCH_HEIGHT: i32 = 96;
 const MAX_BATCH_GLYPHS: usize = 128;
 
 impl GlyphBatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.glyphs.is_empty()
+    }
+
     /// Whether `glyph` may join the glyphs of the batch.
     pub(crate) fn accepts(&self, glyph: &PlacedGlyph) -> bool {
         if self.glyphs.is_empty() {
@@ -224,20 +242,6 @@ enum GlyphSlot {
     Glyph(Arc<CachedGlyph>),
 }
 
-impl GlyphSlot {
-    fn placement(self, x: i32, y: i32) -> CachedPlacement {
-        match self {
-            GlyphSlot::Unknown | GlyphSlot::Uncached => CachedPlacement::Uncached,
-            GlyphSlot::Empty => CachedPlacement::Empty,
-            GlyphSlot::Glyph(cached) => CachedPlacement::Glyph(PlacedGlyph {
-                x: x + cached.x,
-                y: y + cached.y,
-                cached,
-            }),
-        }
-    }
-}
-
 struct MemoEntry {
     id: u128,
     hint: bool,
@@ -247,38 +251,70 @@ struct MemoEntry {
     slots: [GlyphSlot; SUBPIXEL_STEPS as usize],
 }
 
-/// A small direct-mapped table of the glyphs drawn on a page, see [`Renderer::memo_glyph`].
+/// A small direct-mapped table of the glyphs drawn across pages, see [`Renderer::memo_glyph_place`].
+#[derive(Default)]
 pub(crate) struct GlyphMemo {
     entries: Vec<Option<MemoEntry>>,
 }
 
 const MEMO_ENTRIES: usize = 512;
 
-impl Default for GlyphMemo {
-    fn default() -> Self {
-        Self {
-            entries: (0..MEMO_ENTRIES).map(|_| None).collect(),
+impl GlyphMemo {
+    #[inline(always)]
+    fn ensure_init(&mut self) {
+        if self.entries.is_empty() {
+            self.entries.resize_with(MEMO_ENTRIES, || None);
         }
     }
-}
 
-impl GlyphMemo {
+    #[inline(always)]
     fn index(id: u128, linear: &[u64; 4]) -> usize {
         let h = (id as u64) ^ ((id >> 64) as u64) ^ linear[0].rotate_left(17) ^ linear[3];
         (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % MEMO_ENTRIES
     }
+
+    #[inline(always)]
+    pub(crate) fn cached(&self, entry_idx: usize, subpixel: u8) -> &CachedGlyph {
+        let entry = self.entries[entry_idx].as_ref().unwrap();
+        match &entry.slots[usize::from(subpixel)] {
+            GlyphSlot::Glyph(cached) => cached,
+            _ => unreachable!("MemoPlace::Cached only produced for GlyphSlot::Glyph"),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn placed(&self, entry_idx: usize, subpixel: u8, x: i32, y: i32) -> PlacedGlyph {
+        let entry = self.entries[entry_idx].as_ref().unwrap();
+        let GlyphSlot::Glyph(cached) = &entry.slots[usize::from(subpixel)] else {
+            unreachable!("MemoPlace::Cached only produced for GlyphSlot::Glyph");
+        };
+        PlacedGlyph {
+            x: x + cached.x,
+            y: y + cached.y,
+            cached: cached.clone(),
+        }
+    }
 }
 
-/// What the glyph cache has for a glyph.
-pub(crate) enum CachedPlacement {
-    /// The glyph is too large to be cached.
-    Uncached,
+/// What the glyph cache has for a glyph, without cloning `Rc` or `Arc` on a cache hit.
+pub(crate) enum MemoPlace {
     /// The glyph has no pixels.
     Empty,
-    Glyph(PlacedGlyph),
+    /// The glyph bitmap is in `GlyphMemo::entries[entry_idx].slots[subpixel]`.
+    Cached {
+        entry_idx: usize,
+        subpixel: u8,
+        x: i32,
+        y: i32,
+    },
+    /// The glyph is too large to be cached.
+    Uncached {
+        path: Rc<BezPath>,
+        transform: Affine,
+    },
 }
 
-impl Renderer<'_> {
+impl GlobalState {
     /// The bitmap of a glyph at a sub-pixel offset, from the cache or rasterized.
     fn cached_glyph(
         &self,
@@ -296,7 +332,7 @@ impl Renderer<'_> {
             subpixel,
         };
 
-        let cached = self.global.glyph_cache.borrow().get(&key).cloned();
+        let cached = self.glyph_cache.borrow().get(&key).cloned();
         let cached = match cached {
             Some(cached) => cached,
             None => {
@@ -306,8 +342,7 @@ impl Renderer<'_> {
                     return GlyphSlot::Uncached;
                 };
                 let rasterized = rasterized.map(Arc::new);
-                self.global
-                    .glyph_cache
+                self.glyph_cache
                     .borrow_mut()
                     .insert(key, rasterized.clone());
                 rasterized
@@ -320,31 +355,28 @@ impl Renderer<'_> {
         }
     }
 
-    /// The outline of a filled glyph, its final transform (see `fill_outline`) and its cached
-    /// bitmap, like `fill_outline` followed by `placed_glyph`, but remembered for the page in
-    /// [`GlyphMemo`], so that the glyphs of a page that repeat (most of them) skip the lookups in
-    /// the outline and glyph caches.
-    ///
-    /// Both caches only ever return the value they returned the first time for a key, and the
-    /// memo is keyed by everything the results depend on, so the results are the same.
-    pub(crate) fn memo_glyph(
-        &mut self,
+    /// Look up or populate `glyph_memo` for a filled glyph without cloning `Rc<BezPath>` or
+    /// `Arc<CachedGlyph>` on cache hits.
+    pub(crate) fn memo_glyph_place(
+        &self,
+        glyph_memo: &mut GlyphMemo,
         outline: &OutlineGlyph,
         id: u128,
         transform: Affine,
         hint: bool,
-    ) -> (Rc<BezPath>, Affine, CachedPlacement) {
+    ) -> MemoPlace {
+        glyph_memo.ensure_init();
         let [a, b, c, d, e, f] = transform.as_coeffs();
         let linear = [a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()];
         let index = GlyphMemo::index(id, &linear);
 
         let hit = matches!(
-            &self.glyph_memo.entries[index],
+            &glyph_memo.entries[index],
             Some(entry) if entry.id == id && entry.hint == hint && entry.linear == linear
         );
         if !hit {
-            let (path, _, hinted) = self.fill_outline(outline, id, transform, hint);
-            self.glyph_memo.entries[index] = Some(MemoEntry {
+            let (path, _, hinted) = crate::glyph::fill_outline(self, outline, id, transform, hint);
+            glyph_memo.entries[index] = Some(MemoEntry {
                 id,
                 hint,
                 linear,
@@ -354,7 +386,7 @@ impl Renderer<'_> {
             });
         }
 
-        let entry = self.glyph_memo.entries[index].as_ref().unwrap();
+        let entry = glyph_memo.entries[index].as_ref().unwrap();
         let hinted = entry.hinted;
         // `fill_outline` rounds the vertical offset of hinted glyphs and keeps everything else.
         let transform = if hinted {
@@ -362,21 +394,35 @@ impl Renderer<'_> {
         } else {
             transform
         };
-        let path = entry.path.clone();
         let (x, y, subpixel) = glyph_position(transform);
 
-        let slot = match &entry.slots[usize::from(subpixel)] {
-            GlyphSlot::Unknown => {
-                let slot = self.cached_glyph(id, hinted, &path, transform, subpixel);
-                let entry = self.glyph_memo.entries[index].as_mut().unwrap();
-                entry.slots[usize::from(subpixel)] = slot.clone();
-                slot
-            }
-            slot => slot.clone(),
-        };
+        if matches!(entry.slots[usize::from(subpixel)], GlyphSlot::Unknown) {
+            let path = entry.path.clone();
+            let slot = self.cached_glyph(id, hinted, &path, transform, subpixel);
+            let entry = glyph_memo.entries[index].as_mut().unwrap();
+            entry.slots[usize::from(subpixel)] = slot;
+        }
 
-        (path, transform, slot.placement(x, y))
+        let entry = glyph_memo.entries[index].as_ref().unwrap();
+        match &entry.slots[usize::from(subpixel)] {
+            GlyphSlot::Unknown | GlyphSlot::Uncached => MemoPlace::Uncached {
+                path: entry.path.clone(),
+                transform,
+            },
+            GlyphSlot::Empty => MemoPlace::Empty,
+            GlyphSlot::Glyph(_) => MemoPlace::Cached {
+                entry_idx: index,
+                subpixel,
+                x,
+                y,
+            },
+        }
     }
+}
+
+use crate::GlobalState;
+
+impl Renderer<'_> {
 
     /// Whether the bitmaps of the glyphs of a run can be combined, which is only exact if
     /// compositing a fully transparent pixel leaves the target untouched and if the way a pixel is
@@ -387,9 +433,16 @@ impl Renderer<'_> {
     /// agree, for anything else a different rectangle can change a pixel by one: a tinted glyph,
     /// or a target that has pixels which are neither fully transparent nor fully opaque.
     pub(crate) fn can_batch_glyphs(&self, props: &DrawProps<'_>, color: AlphaColor<Srgb>) -> bool {
+        color == BLACK && self.can_direct_glyphs(props)
+    }
+
+    /// Whether glyphs of any solid color may be composited into the target directly (quire patch,
+    /// see `direct.rs`): on an opaque target, with the normal blend mode, outside of transparency
+    /// groups and without a soft mask. Each pixel is then composited on its own, so unlike
+    /// batching this does not depend on the color.
+    pub(crate) fn can_direct_glyphs(&self, props: &DrawProps<'_>) -> bool {
         self.opaque_target
             && self.layer_depth == 0
-            && color == BLACK
             && props.soft_mask.is_none()
             && matches!(props.blend_mode, BlendMode::Normal)
     }

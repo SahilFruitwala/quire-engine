@@ -111,8 +111,9 @@ fn cache_does_not_conflate_fonts_with_shared_glyph_names() {
 
     // "WWW iii" has very different widths in Helvetica, Times and Courier.
     let shared = TextCache::new();
-    let widths: Vec<f32> = pages[..3]
+    let widths: Vec<f32> = pages
         .iter()
+        .take(3)
         .map(|p| {
             let items = extract_page_text_with_boxes_cached(p, &shared);
             let it = items

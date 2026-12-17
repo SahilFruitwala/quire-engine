@@ -23,7 +23,7 @@ include = [
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-flate2 = "1"
+flate2 = { version = "1", features = ["zlib-rs"] }
 hayro = "=0.10.0" # exact: vendored, see vendor/README.md
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
 png = "0.18"
@@ -50,5 +50,6 @@ strip = "debuginfo"
 hayro = { path = "vendor/hayro", version = "=0.10.0" }
 hayro-font = { path = "vendor/hayro-font", version = "=0.6.0" }
 hayro-interpret = { path = "vendor/hayro-interpret", version = "=0.10.0" }
+hayro-syntax = { path = "vendor/hayro-syntax", version = "=0.10.0" }
 vello_common = { path = "vendor/vello_common", version = "=0.4.0" }
 vello_cpu = { path = "vendor/vello_cpu", version = "=0.4.0" }

@@ -958,6 +958,8 @@ impl RenderContext {
             TargetInit::SrcOver => {}
         }
 
+        // quire patch: tell the row tracker whether this target can be tracked exactly.
+        crate::track::begin_render(target_fully_covered && settings.offset == (0, 0));
         self.dispatcher.rasterize(
             target,
             self.width,
@@ -966,6 +968,7 @@ impl RenderContext {
             &self.encoded_paints,
             &resources.image_registry,
         );
+        crate::track::end_render();
         // TODO: We need to figure something out here API-wise. At the moment, the user can
         // theoretically rasterize the same `RenderContext` multiple times without resetting in-between.
         // However, if glyph caching is enabled, this method call could now evict that were previously

@@ -132,7 +132,7 @@ pub(crate) struct TextState<'a> {
 }
 
 impl<'a> TextState<'a> {
-    fn temp_transform(&self) -> Affine {
+    pub(crate) fn temp_transform(&self) -> Affine {
         Affine::new([
             self.font_size as f64 * self.horizontal_scaling() as f64,
             0.0,

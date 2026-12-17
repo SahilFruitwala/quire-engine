@@ -233,6 +233,13 @@ impl DepthBuffer {
         )
     }
 
+    pub(crate) fn ensure_width(&mut self, buffer_width: u16) {
+        let needed = usize::from(buffer_width.div_ceil(DEPTH_BUCKET_WIDTH));
+        if self.data.len() != needed {
+            self.data.resize(needed, 0);
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.data.fill(0);
     }

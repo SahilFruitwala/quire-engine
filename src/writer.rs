@@ -1,5 +1,6 @@
 //! Mutable PDF object model, `hayro-syntax` importer, and deterministic PDF 1.4/1.5 writer.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write as IoWrite;
 
@@ -381,9 +382,10 @@ impl PdfBuilder {
         encrypt: Option<&crate::encrypt::EncryptOptions>,
     ) -> Result<Vec<u8>, EngineError> {
         // 1. Collect reachable objects in deterministic DFS order.
-        let mut order = Vec::new();
-        let mut visited = HashSet::new();
+        let mut order = Vec::with_capacity(self.objects.len());
+        let mut visited = HashSet::with_capacity(self.objects.len());
         let mut stack = Vec::new();
+        let mut refs = Vec::new();
         if let Some(info) = info_id {
             stack.push(info);
         }
@@ -395,9 +397,9 @@ impl PdfBuilder {
             }
             order.push(id);
             if let Some(obj) = self.get(id) {
-                let mut refs = Vec::new();
+                refs.clear();
                 collect_refs(obj, &mut refs);
-                for r in refs.into_iter().rev() {
+                for &r in refs.iter().rev() {
                     if !visited.contains(&r) {
                         stack.push(r);
                     }
@@ -425,30 +427,33 @@ impl PdfBuilder {
         });
 
         // 3. Serialize header + body.
-        let mut out = Vec::with_capacity(4096);
+        let mut out = Vec::with_capacity((order.len() * 128).max(4096));
         if enc_ctx.is_some() {
             out.extend_from_slice(b"%PDF-1.6\n%\xE2\xE3\xCF\xD3\n");
         } else {
             out.extend_from_slice(b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n");
         }
 
+        let mut scratch = String::with_capacity(32);
         let mut offsets = Vec::with_capacity(order.len() + usize::from(enc_ctx.is_some()));
         for &old_id in &order {
             let new_id = remap[&old_id];
             offsets.push(out.len());
-            let _ = writeln!(out, "{new_id} 0 obj");
+            write_usize(new_id as usize, &mut out);
+            out.extend_from_slice(b" 0 obj\n");
             let obj = self.get(old_id).unwrap_or(&PdfObj::Null);
             let obj_enc = enc_ctx.as_ref().map(|c| (c, new_id));
-            write_obj(obj, &remap, compress, obj_enc, &mut out);
+            write_obj(obj, &remap, compress, obj_enc, &mut scratch, &mut out);
             out.extend_from_slice(b"\nendobj\n");
         }
 
         let encrypt_new_id = if let Some(ref ctx) = enc_ctx {
             let eid = (order.len() + 1) as u32;
             offsets.push(out.len());
-            let _ = writeln!(out, "{eid} 0 obj");
+            write_usize(eid as usize, &mut out);
+            out.extend_from_slice(b" 0 obj\n");
             let enc_dict = ctx.build_encrypt_dict();
-            write_obj(&enc_dict, &remap, false, None, &mut out);
+            write_obj(&enc_dict, &remap, false, None, &mut scratch, &mut out);
             out.extend_from_slice(b"\nendobj\n");
             Some(eid)
         } else {
@@ -458,9 +463,11 @@ impl PdfBuilder {
         // 4. Write classic xref table (universally accepted by qpdf, pdf.js, Acrobat, hayro).
         let xref_offset = out.len();
         let total = offsets.len() + 1;
-        let _ = write!(out, "xref\n0 {total}\n0000000000 65535 f \n");
+        out.extend_from_slice(b"xref\n0 ");
+        write_usize(total, &mut out);
+        out.extend_from_slice(b"\n0000000000 65535 f \n");
         for off in offsets {
-            let _ = writeln!(out, "{off:010} 00000 n ");
+            write_xref_offset(off, &mut out);
         }
 
         // 5. Trailer with /ID (matching encryption key derivation when encrypted).
@@ -506,21 +513,21 @@ fn write_obj(
     remap: &HashMap<u32, u32>,
     compress: bool,
     enc: Option<(&crate::encrypt::EncryptContext, u32)>,
+    scratch: &mut String,
     out: &mut Vec<u8>,
 ) {
     match obj {
         PdfObj::Null => out.extend_from_slice(b"null"),
         PdfObj::Bool(true) => out.extend_from_slice(b"true"),
         PdfObj::Bool(false) => out.extend_from_slice(b"false"),
-        PdfObj::Int(n) => {
-            let _ = write!(out, "{n}");
-        }
+        PdfObj::Int(n) => write_i64(*n, out),
         PdfObj::Real(f) => {
             if !f.is_finite() {
                 out.extend_from_slice(b"0");
             } else {
-                let s = format!("{f:.4}");
-                let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+                scratch.clear();
+                let _ = std::fmt::Write::write_fmt(scratch, format_args!("{f:.4}"));
+                let trimmed = scratch.trim_end_matches('0').trim_end_matches('.');
                 if trimmed.is_empty() || trimmed == "-0" {
                     out.extend_from_slice(b"0");
                 } else {
@@ -542,44 +549,39 @@ fn write_obj(
                 if idx > 0 {
                     out.push(b' ');
                 }
-                write_obj(item, remap, compress, enc, out);
+                write_obj(item, remap, compress, enc, scratch, out);
             }
             out.push(b']');
         }
-        PdfObj::Dict(pairs) => write_dict(pairs, remap, compress, enc, None, out),
+        PdfObj::Dict(pairs) => write_dict(pairs, remap, compress, enc, None, false, scratch, out),
         PdfObj::Stream { dict, data } => {
             let has_filter = dict
                 .iter()
                 .any(|(k, _)| k.as_slice() == b"Filter" || k.as_slice() == b"F");
-            let (mut final_data, added_flate) = if compress && !has_filter && data.len() > 64 {
-                let deflated = flate_compress(data);
-                if deflated.len() + 24 < data.len() {
-                    (deflated, true)
+            let (mut final_data, added_flate): (Cow<'_, [u8]>, bool) =
+                if compress && !has_filter && data.len() > 64 {
+                    let deflated = flate_compress(data);
+                    if deflated.len() + 24 < data.len() {
+                        (Cow::Owned(deflated), true)
+                    } else {
+                        (Cow::Borrowed(data.as_slice()), false)
+                    }
                 } else {
-                    (data.clone(), false)
-                }
-            } else {
-                (data.clone(), false)
-            };
+                    (Cow::Borrowed(data.as_slice()), false)
+                };
 
             if let Some((ctx, obj_num)) = enc {
-                final_data = ctx.encrypt_bytes(obj_num, 0, &final_data);
+                final_data = Cow::Owned(ctx.encrypt_bytes(obj_num, 0, &final_data));
             }
 
-            let mut dict_with_len: Vec<(Vec<u8>, PdfObj)> = dict
-                .iter()
-                .filter(|(k, _)| k.as_slice() != b"Length")
-                .cloned()
-                .collect();
-            if added_flate {
-                dict_with_len.push((b"Filter".to_vec(), PdfObj::name(b"FlateDecode")));
-            }
             write_dict(
-                &dict_with_len,
+                dict,
                 remap,
                 compress,
                 enc,
                 Some(final_data.len()),
+                added_flate,
+                scratch,
                 out,
             );
             out.extend_from_slice(b"\nstream\n");
@@ -588,7 +590,8 @@ fn write_obj(
         }
         PdfObj::Ref(old_id) => {
             if let Some(&new_id) = remap.get(old_id) {
-                let _ = write!(out, "{new_id} 0 R");
+                write_usize(new_id as usize, out);
+                out.extend_from_slice(b" 0 R");
             } else {
                 out.extend_from_slice(b"null");
             }
@@ -596,31 +599,76 @@ fn write_obj(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_dict(
     pairs: &[(Vec<u8>, PdfObj)],
     remap: &HashMap<u32, u32>,
     compress: bool,
     enc: Option<(&crate::encrypt::EncryptContext, u32)>,
     stream_len: Option<usize>,
+    added_flate: bool,
+    scratch: &mut String,
     out: &mut Vec<u8>,
 ) {
     out.extend_from_slice(b"<<");
     for (k, v) in pairs {
+        if stream_len.is_some() && k.as_slice() == b"Length" {
+            continue;
+        }
         out.push(b' ');
         write_name(k, out);
         out.push(b' ');
-        write_obj(v, remap, compress, enc, out);
+        write_obj(v, remap, compress, enc, scratch, out);
+    }
+    if added_flate {
+        out.extend_from_slice(b" /Filter /FlateDecode");
     }
     if let Some(len) = stream_len {
-        let _ = write!(out, " /Length {len}");
+        out.extend_from_slice(b" /Length ");
+        write_usize(len, out);
     }
     out.extend_from_slice(b" >>");
+}
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+fn write_usize(mut v: usize, out: &mut Vec<u8>) {
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[idx..]);
+}
+
+fn write_i64(v: i64, out: &mut Vec<u8>) {
+    if v < 0 {
+        out.push(b'-');
+    }
+    write_usize(v.unsigned_abs() as usize, out);
+}
+
+fn write_xref_offset(mut v: usize, out: &mut Vec<u8>) {
+    let mut buf = *b"0000000000 00000 n \n";
+    let mut pos = 10;
+    while pos > 0 && v > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    out.extend_from_slice(&buf);
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{b:02X}"));
+        s.push(HEX_UPPER[(b >> 4) as usize] as char);
+        s.push(HEX_UPPER[(b & 0x0F) as usize] as char);
     }
     s
 }
@@ -635,7 +683,9 @@ fn write_name(bytes: &[u8], out: &mut Vec<u8>) {
                 b'#' | b'/' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'%'
             )
         {
-            let _ = write!(out, "#{b:02X}");
+            out.push(b'#');
+            out.push(HEX_UPPER[(b >> 4) as usize]);
+            out.push(HEX_UPPER[(b & 0x0F) as usize]);
         } else {
             out.push(b);
         }
@@ -664,7 +714,8 @@ fn write_string(bytes: &[u8], out: &mut Vec<u8>) {
     } else {
         out.push(b'<');
         for &b in bytes {
-            let _ = write!(out, "{b:02X}");
+            out.push(HEX_UPPER[(b >> 4) as usize]);
+            out.push(HEX_UPPER[(b & 0x0F) as usize]);
         }
         out.push(b'>');
     }

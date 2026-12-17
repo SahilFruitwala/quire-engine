@@ -119,7 +119,7 @@ pub fn read_annotations(
 ) -> Result<Vec<AnnotationInfo>, EngineError> {
     let pdf = doc.pdf();
     let pages = pdf.pages();
-    let page = pages.get(page_index).ok_or(EngineError::PageOutOfRange {
+    let page = pages.get(page_index).ok_or_else(|| EngineError::PageOutOfRange {
         page: page_index,
         count: pages.len(),
     })?;

@@ -185,7 +185,7 @@ pub fn interpret<'a>(
     device: &mut impl Device<'a>,
 ) {
     let num_states = context.num_states();
-    let mut font_dict_cache = FxHashMap::<Name<'a>, Dict<'a>>::default();
+    let mut font_cache = FxHashMap::<Name<'a>, Option<crate::interpret::state::TextStateFont<'a>>>::default();
 
     context.save_state();
 
@@ -193,21 +193,28 @@ pub fn interpret<'a>(
         match op {
             TypedInstruction::SaveState(_) => context.save_state(),
             TypedInstruction::StrokeColorDeviceRgb(s) => {
-                context.stroke_paint_mut().color_space = ColorSpace::device_rgb();
-                context.stroke_paint_mut().color =
-                    smallvec![s.0.as_f32(), s.1.as_f32(), s.2.as_f32()];
-                context.stroke_paint_mut().pattern = None;
+                let p = context.stroke_paint_mut();
+                if !p.color_space.is_device_rgb() {
+                    p.color_space = ColorSpace::device_rgb();
+                }
+                p.color = smallvec![s.0.as_f32(), s.1.as_f32(), s.2.as_f32()];
+                p.pattern = None;
             }
             TypedInstruction::StrokeColorDeviceGray(s) => {
-                context.stroke_paint_mut().color_space = ColorSpace::device_gray();
-                context.stroke_paint_mut().color = smallvec![s.0.as_f32()];
-                context.stroke_paint_mut().pattern = None;
+                let p = context.stroke_paint_mut();
+                if !p.color_space.is_device_gray() {
+                    p.color_space = ColorSpace::device_gray();
+                }
+                p.color = smallvec![s.0.as_f32()];
+                p.pattern = None;
             }
             TypedInstruction::StrokeColorCmyk(s) => {
-                context.stroke_paint_mut().color_space = ColorSpace::device_cmyk();
-                context.stroke_paint_mut().color =
-                    smallvec![s.0.as_f32(), s.1.as_f32(), s.2.as_f32(), s.3.as_f32()];
-                context.stroke_paint_mut().pattern = None;
+                let p = context.stroke_paint_mut();
+                if !p.color_space.is_device_cmyk() {
+                    p.color_space = ColorSpace::device_cmyk();
+                }
+                p.color = smallvec![s.0.as_f32(), s.1.as_f32(), s.2.as_f32(), s.3.as_f32()];
+                p.pattern = None;
             }
             TypedInstruction::LineWidth(w) => {
                 context.stroke_props_mut().line_width = w.0.as_f32();
@@ -271,21 +278,28 @@ pub fn interpret<'a>(
                 fill_stroke_path(context, device, FillRule::NonZero);
             }
             TypedInstruction::NonStrokeColorDeviceGray(s) => {
-                context.fill_paint_mut().color_space = ColorSpace::device_gray();
-                context.fill_paint_mut().color = smallvec![s.0.as_f32()];
-                context.fill_paint_mut().pattern = None;
+                let p = context.fill_paint_mut();
+                if !p.color_space.is_device_gray() {
+                    p.color_space = ColorSpace::device_gray();
+                }
+                p.color = smallvec![s.0.as_f32()];
+                p.pattern = None;
             }
             TypedInstruction::NonStrokeColorDeviceRgb(s) => {
-                context.fill_paint_mut().color_space = ColorSpace::device_rgb();
-                context.fill_paint_mut().color =
-                    smallvec![s.0.as_f32(), s.1.as_f32(), s.2.as_f32()];
-                context.fill_paint_mut().pattern = None;
+                let p = context.fill_paint_mut();
+                if !p.color_space.is_device_rgb() {
+                    p.color_space = ColorSpace::device_rgb();
+                }
+                p.color = smallvec![s.0.as_f32(), s.1.as_f32(), s.2.as_f32()];
+                p.pattern = None;
             }
             TypedInstruction::NonStrokeColorCmyk(s) => {
-                context.fill_paint_mut().color_space = ColorSpace::device_cmyk();
-                context.fill_paint_mut().color =
-                    smallvec![s.0.as_f32(), s.1.as_f32(), s.2.as_f32(), s.3.as_f32()];
-                context.fill_paint_mut().pattern = None;
+                let p = context.fill_paint_mut();
+                if !p.color_space.is_device_cmyk() {
+                    p.color_space = ColorSpace::device_cmyk();
+                }
+                p.color = smallvec![s.0.as_f32(), s.1.as_f32(), s.2.as_f32(), s.3.as_f32()];
+                p.pattern = None;
             }
             TypedInstruction::LineTo(m) => {
                 if !context.path().elements().is_empty() {
@@ -497,13 +511,16 @@ pub fn interpret<'a>(
             TypedInstruction::TextFont(t) => {
                 let name = t.0;
 
-                let font = if let Some(font_dict) = font_dict_cache.get(name).cloned() {
-                    context.resolve_font(&font_dict)
-                } else if let Some(font_dict) = resources.get_font(name) {
-                    font_dict_cache.insert(name.clone(), font_dict.clone());
-                    context.resolve_font(&font_dict)
+                let font = if let Some(font) = font_cache.get(name) {
+                    font.clone()
                 } else {
-                    context.fallback_font()
+                    let resolved = if let Some(font_dict) = resources.get_font(name) {
+                        context.resolve_font(&font_dict)
+                    } else {
+                        context.fallback_font()
+                    };
+                    font_cache.insert(name.clone(), resolved.clone());
+                    resolved
                 };
 
                 context.text_state_mut().font_size = t.1.as_f32();

@@ -57,6 +57,21 @@ impl ComposeExt for BlendMode {
     }
 }
 
+/// [`ComposeExt::compose`] for `SrcOver` with an alpha mask, inlined into the loops that use it.
+#[inline(always)]
+pub(crate) fn src_over_masked<S: Simd>(
+    simd: S,
+    src_c: u8x32<S>,
+    bg_c: u8x32<S>,
+    alpha_mask: u8x32<S>,
+) -> u8x32<S> {
+    let res = SrcOver::compose(simd, src_c, bg_c);
+    let alpha_mask_inv = 255 - alpha_mask;
+    let p1 = widen(alpha_mask) * widen(res);
+    let p2 = widen(alpha_mask_inv) * widen(bg_c);
+    narrow((p1 + p2).div_255())
+}
+
 macro_rules! compose {
     ($name:ident, $fa:expr, $fb:expr, $sat:expr) => {
         struct $name;

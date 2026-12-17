@@ -1,27 +1,38 @@
 use hayro_syntax::object::dict::keys::{BASE_STATE, D, OCGS, OCMD, OCPROPERTIES, OFF, ON, P, TYPE};
 use hayro_syntax::object::{Array, Dict, Name, ObjectIdentifier};
 use std::collections::HashSet;
+use std::sync::{Arc, LazyLock};
+
+static EMPTY_OCGS: LazyLock<Arc<HashSet<ObjectIdentifier>>> =
+    LazyLock::new(|| Arc::new(HashSet::new()));
 
 pub(crate) struct OcgState {
-    inactive_ocgs: HashSet<ObjectIdentifier>,
+    inactive_ocgs: Arc<HashSet<ObjectIdentifier>>,
     visibility_stack: Vec<bool>,
 }
 
 impl OcgState {
     fn dummy() -> Self {
         Self {
-            inactive_ocgs: HashSet::default(),
+            inactive_ocgs: EMPTY_OCGS.clone(),
             visibility_stack: vec![],
         }
     }
 
-    pub(crate) fn from_catalog(catalog: &Dict<'_>) -> Self {
+    pub(crate) fn from_inactive(inactive_ocgs: Arc<HashSet<ObjectIdentifier>>) -> Self {
+        Self {
+            inactive_ocgs,
+            visibility_stack: Vec::new(),
+        }
+    }
+
+    pub(crate) fn inactive_from_catalog(catalog: &Dict<'_>) -> Arc<HashSet<ObjectIdentifier>> {
         let Some(oc_properties) = catalog.get::<Dict<'_>>(OCPROPERTIES) else {
-            return Self::dummy();
+            return EMPTY_OCGS.clone();
         };
 
         let Some(config) = oc_properties.get::<Dict<'_>>(D) else {
-            return Self::dummy();
+            return EMPTY_OCGS.clone();
         };
 
         let mut inactive = HashSet::new();
@@ -59,10 +70,7 @@ impl OcgState {
         read_ocg_array(ON, true);
         read_ocg_array(OFF, false);
 
-        Self {
-            inactive_ocgs: inactive,
-            visibility_stack: Vec::new(),
-        }
+        Arc::new(inactive)
     }
 
     pub(crate) fn begin_single_oc(&mut self, ocg_id: ObjectIdentifier) {

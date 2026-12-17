@@ -186,6 +186,8 @@ pub mod fine;
 pub mod region;
 #[doc(hidden)]
 pub mod span;
+#[doc(hidden)]
+pub mod track;
 
 pub use render::{
     PixelFormat, RasterizerSettings, RenderContext, RenderSettings, Resources, TargetInit,

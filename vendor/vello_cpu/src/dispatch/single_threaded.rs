@@ -6,7 +6,7 @@ use crate::coarse::CommandBucketer;
 use crate::coarse::depth::DepthBuffer;
 use crate::dispatch::Dispatcher;
 use crate::filter::context::FilterContext;
-use crate::fine::{Fine, FineKernel, FineRenderParams, FineResources, rasterize_region};
+use crate::fine::{Fine, FineKernel, FineRenderParams, FineResources, FineScratch, Numeric, rasterize_region};
 use crate::kurbo::{Affine, BezPath, Rect, Stroke};
 use crate::peniko::{BlendMode, Fill};
 use crate::record::RecordedFill;
@@ -28,11 +28,43 @@ use vello_common::strip_generator::{GenerationMode, StripStorage};
 use vello_common::util::strip_bbox;
 use vello_common::viewport::ViewportState;
 
+trait ScratchKind: Numeric {
+    fn take(pools: &FinePools) -> Option<FineScratch<Self>>;
+    fn put(pools: &FinePools, scratch: FineScratch<Self>);
+}
+
+impl ScratchKind for u8 {
+    fn take(pools: &FinePools) -> Option<FineScratch<Self>> {
+        pools.u8_scratch.borrow_mut().take()
+    }
+    fn put(pools: &FinePools, scratch: FineScratch<Self>) {
+        *pools.u8_scratch.borrow_mut() = Some(scratch);
+    }
+}
+
+impl ScratchKind for f32 {
+    fn take(pools: &FinePools) -> Option<FineScratch<Self>> {
+        pools.f32_scratch.borrow_mut().take()
+    }
+    fn put(pools: &FinePools, scratch: FineScratch<Self>) {
+        *pools.f32_scratch.borrow_mut() = Some(scratch);
+    }
+}
+
+#[derive(Debug, Default)]
+struct FinePools {
+    u8_scratch: RefCell<Option<FineScratch<u8>>>,
+    f32_scratch: RefCell<Option<FineScratch<f32>>>,
+    depth: RefCell<Option<DepthBuffer>>,
+}
+
 /// Single-threaded implementation of the rendering dispatcher.
 #[derive(Debug)]
 pub(crate) struct SingleThreadedDispatcher {
     /// Reusable coarse bucketer that converts recorded commands into per-row render commands.
     bucketer: RefCell<CommandBucketer>,
+    /// Reusable fine/depth scratch buffers across renders.
+    fine_pools: FinePools,
     /// Viewport state.
     viewport: ViewportState,
     /// Recorder for root and filter-layer command streams, plus layer metadata.
@@ -53,6 +85,7 @@ impl SingleThreadedDispatcher {
     pub(crate) fn new(width: u16, height: u16, level: Level) -> Self {
         Self {
             bucketer: RefCell::new(CommandBucketer::from_wh(width, height)),
+            fine_pools: FinePools::default(),
             viewport: ViewportState::new(width, height, level),
             recorder: CommandRecorder::new(width, height),
             strip_storage: StripStorage::new(GenerationMode::Append),
@@ -109,7 +142,9 @@ impl SingleThreadedDispatcher {
         settings: RasterizerSettings,
         encoded_paints: &[EncodedPaint],
         image_resolver: &dyn ImageResolver,
-    ) {
+    ) where
+        F::Numeric: ScratchKind,
+    {
         let filters = self.rasterize_filter_layers::<S, F>(simd, encoded_paints, image_resolver);
         let target_init = settings.target_init.map(PremulColor::from_alpha_color);
         let params = FineRenderParams {
@@ -117,6 +152,8 @@ impl SingleThreadedDispatcher {
             target_offset: settings.offset,
         };
 
+        // quire patch: only the root target (not the filter layers above) is tracked.
+        crate::track::activate();
         self.bucket_and_rasterize::<S, F>(
             simd,
             &self.recorder.nodes,
@@ -129,6 +166,7 @@ impl SingleThreadedDispatcher {
             encoded_paints,
             image_resolver,
         );
+        crate::track::deactivate();
     }
 
     fn bucket_and_rasterize<S: Simd, F: FineKernel<S>>(
@@ -143,7 +181,9 @@ impl SingleThreadedDispatcher {
         root_is_blend_target: bool,
         encoded_paints: &[EncodedPaint],
         image_resolver: &dyn ImageResolver,
-    ) {
+    ) where
+        F::Numeric: ScratchKind,
+    {
         let mut bucketer = self.bucketer.borrow_mut();
         bucketer.reset(viewport);
         bucketer.bucket_commands(
@@ -168,7 +208,7 @@ impl SingleThreadedDispatcher {
             params.target_offset,
             bucketer.rows().len(),
         );
-        Self::rasterize_target::<S, F>(
+        self.rasterize_target::<S, F>(
             simd,
             &bucketer,
             resources,
@@ -179,16 +219,25 @@ impl SingleThreadedDispatcher {
     }
 
     fn rasterize_target<S: Simd, F: FineKernel<S>>(
+        &self,
         simd: S,
         bucketer: &CommandBucketer,
         resources: FineResources<'_>,
         regions: &mut Regions<'_>,
         target_init: TargetInit<PremulColor>,
         root_is_blend_target: bool,
-    ) {
-        // TODO: Reuse fine and depth buffer across targets?
-        let mut fine = Fine::<S, F>::new(simd, bucketer.width());
-        let mut depth = DepthBuffer::new(bucketer.width());
+    ) where
+        F::Numeric: ScratchKind,
+    {
+        let scratch = F::Numeric::take(&self.fine_pools).unwrap_or_default();
+        let mut fine = Fine::<S, F>::from_scratch(simd, bucketer.width(), scratch);
+        let mut depth = self
+            .fine_pools
+            .depth
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| DepthBuffer::new(bucketer.width()));
+        depth.ensure_width(bucketer.width());
         regions.update(|region| {
             rasterize_region::<S, F>(
                 &mut fine,
@@ -200,6 +249,8 @@ impl SingleThreadedDispatcher {
                 root_is_blend_target,
             );
         });
+        F::Numeric::put(&self.fine_pools, fine.into_scratch());
+        *self.fine_pools.depth.borrow_mut() = Some(depth);
     }
 
     fn record_fill(
@@ -222,7 +273,10 @@ impl SingleThreadedDispatcher {
         simd: S,
         encoded_paints: &[EncodedPaint],
         image_resolver: &dyn ImageResolver,
-    ) -> FilterContext {
+    ) -> FilterContext
+    where
+        F::Numeric: ScratchKind,
+    {
         // TODO: Reuse across frames so that pixmaps can be reused.
         let mut filter_ctx = FilterContext::new(self.recorder.layers.len());
         // We record filter layers upon "push", so nested filter layers get added after their

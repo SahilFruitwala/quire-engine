@@ -99,20 +99,14 @@ export class EngineDocument {
 
   /** Render 0-based `page` at `dpi` (default 150) to straight RGBA8 pixels. */
   render(page, dpi = 150) {
-    let rendered;
-    try {
-      rendered = this.#assertOpen().render(page, dpi);
-    } catch (err) {
-      throw wrapWasmError(err);
-    }
-    try {
-      const width = rendered.width;
-      const height = rendered.height;
-      const data = rendered.takeData();
-      return { width, height, data };
-    } finally {
-      rendered.free();
-    }
+    // Render into the document's reusable buffer (no per-call allocation or zero-fill in WASM) and
+    // copy the pixels out once. The result is a fresh, caller-owned `Uint8Array`.
+    const info = this.#renderToBuffer(page, dpi, undefined);
+    return {
+      width: info[2],
+      height: info[3],
+      data: new Uint8Array(wasmBuffer(), info[0], info[1]).slice(),
+    };
   }
 
   /**

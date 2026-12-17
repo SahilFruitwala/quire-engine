@@ -31,7 +31,7 @@ use hayro_syntax::object::Stream;
 use hayro_syntax::object::dict::keys::*;
 use smallvec::{SmallVec, smallvec};
 use std::ops::Deref;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 const MAX_COLOR_SPACE_DEPTH: u8 = 32;
 
@@ -284,15 +284,36 @@ impl ColorSpace {
     }
 
     pub(crate) fn device_gray() -> Self {
-        Self(Arc::new(ColorSpaceType::DeviceGray(DeviceGray)))
+        static GRAY: LazyLock<ColorSpace> =
+            LazyLock::new(|| ColorSpace(Arc::new(ColorSpaceType::DeviceGray(DeviceGray))));
+        GRAY.clone()
     }
 
     pub(crate) fn device_rgb() -> Self {
-        Self(Arc::new(ColorSpaceType::DeviceRgb(DeviceRgb)))
+        static RGB: LazyLock<ColorSpace> =
+            LazyLock::new(|| ColorSpace(Arc::new(ColorSpaceType::DeviceRgb(DeviceRgb))));
+        RGB.clone()
     }
 
     pub(crate) fn device_cmyk() -> Self {
-        Self(Arc::new(ColorSpaceType::DeviceCmyk(DeviceCmyk)))
+        static CMYK: LazyLock<ColorSpace> =
+            LazyLock::new(|| ColorSpace(Arc::new(ColorSpaceType::DeviceCmyk(DeviceCmyk))));
+        CMYK.clone()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_device_gray(&self) -> bool {
+        matches!(self.0.as_ref(), ColorSpaceType::DeviceGray(_))
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_device_rgb(&self) -> bool {
+        matches!(self.0.as_ref(), ColorSpaceType::DeviceRgb(_))
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_device_cmyk(&self) -> bool {
+        matches!(self.0.as_ref(), ColorSpaceType::DeviceCmyk(_))
     }
 
     pub(crate) fn pattern() -> Self {

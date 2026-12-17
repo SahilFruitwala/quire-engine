@@ -15,9 +15,11 @@
 //! gives the same pixels as rendering it at once.
 
 use crate::Renderer;
-use crate::glyph_cache::PlacedGlyph;
+use crate::glyph_cache::CachedGlyph;
+use fearless_simd::{Bytes, Simd, SimdBase, SimdNarrow, SimdWiden, u8x16, u16x8, u32x4};
 use kurbo::{Affine, BezPath, PathEl, Rect};
 use vello_cpu::color::{AlphaColor, Srgb};
+use vello_cpu::track::CleanRows;
 use vello_cpu::{PixmapMut, RasterizerSettings, RenderContext, Resources, TargetInit};
 
 /// After this many partial renders, glyphs of the page go through vello_cpu again, so that pages
@@ -36,6 +38,11 @@ pub struct DirectTarget<'t> {
     pub resources: &'t mut Resources,
     /// The color the target is cleared to. It must be opaque.
     pub background: AlphaColor<Srgb>,
+    /// Which rows of the target still hold the background from the last page rendered into it, so
+    /// that clearing them can be skipped. Only rows that the render writes to are reported dirty.
+    pub clean: Option<&'t mut CleanRows>,
+    /// Whether `data` is already filled with `background` (for example by `Vec::resize(..., 255)`).
+    pub precleared: bool,
 }
 
 #[derive(Default)]
@@ -44,7 +51,7 @@ pub(crate) struct DirectFlags {
     flushed: bool,
     flushes: u32,
     /// No more glyphs are drawn directly on this page.
-    disabled: bool,
+    pub(crate) disabled: bool,
     /// Whether a glyph was drawn directly.
     pub(crate) used: bool,
 }
@@ -57,8 +64,11 @@ pub(crate) struct DirectState<'t> {
 /// What the renderer needs of a [`DirectState`], without its lifetime.
 pub(crate) trait DirectOps {
     fn flags(&mut self) -> &mut DirectFlags;
-    fn render(&mut self, ctx: &mut RenderContext);
-    fn pixels(&mut self) -> (&mut [u8], u16, u16);
+    /// Ensure everything in `ctx` is flushed to the target and return `Ok((data, width, height))`
+    /// ready for direct glyph compositing, or `Err(disabled)` if direct compositing cannot be used.
+    fn prepare(&mut self, ctx: &mut RenderContext) -> Result<(&mut [u8], u16, u16), bool>;
+    /// Report that pixel rows `y0..y1` of the target are written to.
+    fn mark_dirty(&mut self, y0: i32, y1: i32);
 }
 
 impl DirectOps for DirectState<'_> {
@@ -66,12 +76,28 @@ impl DirectOps for DirectState<'_> {
         &mut self.flags
     }
 
-    fn render(&mut self, ctx: &mut RenderContext) {
-        DirectState::render(self, ctx);
+    fn prepare(&mut self, ctx: &mut RenderContext) -> Result<(&mut [u8], u16, u16), bool> {
+        if self.flags.disabled {
+            return Err(true);
+        }
+        if !self.flags.flushed || ctx.has_commands() {
+            if self.flags.flushes >= MAX_FLUSHES || !ctx.can_clear_commands() {
+                self.flags.disabled = true;
+                return Err(true);
+            }
+            self.flags.flushes += 1;
+            DirectState::render(self, ctx);
+            let cleared = ctx.clear_commands();
+            debug_assert!(cleared);
+        }
+        self.flags.used = true;
+        Ok((self.target.data, self.target.width, self.target.height))
     }
 
-    fn pixels(&mut self) -> (&mut [u8], u16, u16) {
-        (self.target.data, self.target.width, self.target.height)
+    fn mark_dirty(&mut self, y0: i32, y1: i32) {
+        if let Some(c) = self.target.clean.as_deref_mut() {
+            c.mark_dirty_pixel_rows(y0, y1);
+        }
     }
 }
 
@@ -88,13 +114,33 @@ impl<'t> DirectState<'t> {
     pub(crate) fn render(&mut self, ctx: &mut RenderContext) {
         ctx.flush();
         let t = &mut self.target;
-        let target = PixmapMut::new(t.width, t.height, t.data)
+        if !self.flags.flushed
+            && !ctx.has_commands()
+            && t.background == vello_cpu::color::palette::css::WHITE
+        {
+            if t.precleared && self.flags.flushes <= 1 {
+                self.flags.flushed = true;
+                return;
+            }
+            if let Some(c) = t.clean.as_deref_mut() {
+                c.clear_dirty_rows(t.data, t.width, t.height, [255, 255, 255, 255]);
+            } else {
+                t.data.fill(255);
+            }
+            self.flags.flushed = true;
+            return;
+        }
+        let target = PixmapMut::new(t.width, t.height, &mut *t.data)
             .expect("target length equals width * height * 4");
         let target_init = if self.flags.flushed {
             TargetInit::SrcOver
         } else {
             TargetInit::Clear(t.background)
         };
+        let tracked = t.clean.as_deref_mut().map(core::mem::take);
+        if let Some(rows) = tracked {
+            vello_cpu::track::install(rows);
+        }
         ctx.render_with(
             target,
             t.resources,
@@ -103,6 +149,11 @@ impl<'t> DirectState<'t> {
                 ..Default::default()
             },
         );
+        if let Some(c) = t.clean.as_deref_mut()
+            && let Some(rows) = vello_cpu::track::uninstall()
+        {
+            *c = rows;
+        }
         self.flags.flushed = true;
     }
 
@@ -116,6 +167,7 @@ impl<'t> DirectState<'t> {
     /// Clear the target to the background and render `ctx` onto it, ignoring earlier renders.
     pub(crate) fn render_fresh(&mut self, ctx: &mut RenderContext) {
         self.flags.flushed = false;
+        self.target.precleared = false;
         self.render(ctx);
     }
 }
@@ -209,71 +261,189 @@ impl Renderer<'_> {
             Some((x0.max(cx0), y0.max(cy0), x1.min(cx1), y1.min(cy1)))
         })
     }
+}
 
-    /// Composite `glyph` into the target directly, after rendering everything drawn before it.
-    /// Returns `false`, drawing nothing, if it has to go through the render context instead.
-    ///
-    /// The caller checks that the glyph lies within [`Renderer::clip_bounds`] and has drawn every
-    /// glyph it holds back.
-    pub(crate) fn draw_glyph_direct(&mut self, glyph: &PlacedGlyph) -> bool {
-        if self.ctx.has_layers() {
-            return false;
-        }
-        let Some(direct) = self.direct.as_deref_mut() else {
-            return false;
-        };
-        let flags = direct.flags();
-        if flags.disabled {
-            return false;
-        }
-        if !flags.flushed || self.ctx.has_commands() {
-            if flags.flushes >= MAX_FLUSHES || !self.ctx.can_clear_commands() {
-                flags.disabled = true;
-                self.direct_disabled = Some(true);
-                return false;
-            }
-            flags.flushes += 1;
-            direct.render(self.ctx);
-            let cleared = self.ctx.clear_commands();
-            debug_assert!(cleared);
-        }
-        direct.flags().used = true;
+/// Composite `glyph` placed at `(gx, gy)` directly into `data` (`tw` x `th` RGBA8).
+///
+/// `clip_bounds` is `(cx0, cy0, cx1, cy1)` from [`Renderer::clip_bounds`], only needed when
+/// `tint != BLACK_TINT`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn composite_cached_glyph<S: Simd>(
+    simd: S,
+    data: &mut [u8],
+    tw: u16,
+    th: u16,
+    glyph: &CachedGlyph,
+    gx: i32,
+    gy: i32,
+    tint: [u8; 4],
+    clip_bounds: (i32, i32, i32, i32),
+) {
+    let (tw, th) = (i32::from(tw), i32::from(th));
+    let gw_i32 = i32::from(glyph.coverage().width());
+    let gh_i32 = i32::from(glyph.coverage().height());
+    let gr = gx + gw_i32;
+    let gb = gy + gh_i32;
 
-        let (data, tw, th) = direct.pixels();
-        let (tw, th) = (i32::from(tw), i32::from(th));
-        let coverage = glyph.coverage().data();
-        let gw = usize::from(glyph.coverage().width());
-        let stride = tw as usize * 4;
-        // A glyph that lies within the target (nearly all) needs no clipping of its runs.
-        let inside = glyph.x >= 0 && glyph.y >= 0 && glyph.right() <= tw && glyph.bottom() <= th;
-        for run in glyph.runs() {
-            let y = glyph.y + i32::from(run.y);
-            let mut x0 = glyph.x + i32::from(run.x);
-            let mut x1 = x0 + i32::from(run.len);
-            if !inside {
-                if y < 0 || y >= th {
-                    continue;
-                }
-                x0 = x0.max(0);
-                x1 = x1.min(tw);
-                if x0 >= x1 {
-                    continue;
-                }
+    let full = if tint == BLACK_TINT {
+        (0, 0, 0, 0)
+    } else {
+        // The pixels of the tiles that the glyph's rectangle and all clips cover completely and
+        // that no vertical edge of them touches: an edge on a tile border still makes the tile
+        // right of it one that vello_cpu composites with a mask (horizontal edges do not).
+        let (cx0, cy0, cx1, cy1) = clip_bounds;
+        let (x0, y0) = (gx.max(cx0), gy.max(cy0));
+        let (x1, y1) = (gr.min(cx1), gb.min(cy1));
+        (
+            (x0.div_euclid(4) + 1) * 4,
+            (y0 + 3).div_euclid(4) * 4,
+            x1.div_euclid(4) * 4,
+            y1.div_euclid(4) * 4,
+        )
+    };
+
+    let coverage = glyph.coverage().data();
+    let gw = usize::from(glyph.coverage().width());
+    let stride = tw as usize * 4;
+    // A glyph that lies within the target (nearly all) needs no clipping of its runs.
+    let inside = gx >= 0 && gy >= 0 && gr <= tw && gb <= th;
+    for run in glyph.runs() {
+        let y = gy + i32::from(run.y);
+        let mut x0 = gx + i32::from(run.x);
+        let mut x1 = x0 + i32::from(run.len);
+        if !inside {
+            if y < 0 || y >= th {
+                continue;
             }
-            let dst = &mut data
-                [y as usize * stride + x0 as usize * 4..y as usize * stride + x1 as usize * 4];
+            x0 = x0.max(0);
+            x1 = x1.min(tw);
+            if x0 >= x1 {
+                continue;
+            }
+        }
+        let row = &mut data[y as usize * stride..(y as usize + 1) * stride];
+        let sx = (x0 - gx) as usize;
+        let src = &coverage[usize::from(run.y) * gw + sx..][..(x1 - x0) as usize];
+        if tint == BLACK_TINT {
+            let dst = &mut row[x0 as usize * 4..x1 as usize * 4];
             if run.solid {
                 // `(c * 0 + 255) >> 8 == 0`, and the alpha becomes `0 + 255`.
-                for px in dst.as_chunks_mut::<4>().0 {
-                    *px = [0, 0, 0, 255];
-                }
+                dst.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]);
             } else {
-                let sx = (x0 - glyph.x) as usize;
-                let src = &coverage[usize::from(run.y) * gw + sx..][..(x1 - x0) as usize];
-                composite_pixels(dst, src);
+                composite_pixels_simd(simd, dst, src);
             }
+            continue;
         }
-        true
+        // Other colors round differently in the tiles that the glyph's rectangle covers
+        // completely and in the tiles it only touches (see `composite_tinted`).
+        let full_row = y >= full.1 && y < full.3 && full.0 < full.2;
+        let (f0, f1) = if full_row { (full.0, full.2) } else { (x1, x1) };
+        let mut x = x0;
+        while x < x1 {
+            let (end, masked) = if x < f0 {
+                (x1.min(f0), true)
+            } else if x < f1 {
+                (x1.min(f1), false)
+            } else {
+                (x1, true)
+            };
+            let dst = &mut row[x as usize * 4..end as usize * 4];
+            let src = &src[(x - x0) as usize..(end - x0) as usize];
+            if run.solid && tint[3] == 255 {
+                // Coverage 255 gives the tint itself: `(c * 255 + 255) >> 8 == c`, and an
+                // opaque tint leaves nothing of the pixel below.
+                dst.as_chunks_mut::<4>().0.fill(tint);
+            } else {
+                composite_tinted(dst, src, tint, masked);
+            }
+            x = end;
+        }
+    }
+}
+
+const BLACK_TINT: [u8; 4] = [0, 0, 0, 255];
+
+/// The premultiplied color as `u8`, as vello_cpu's tint of a coverage mask turns it into.
+pub(crate) fn tint_bytes(color: AlphaColor<Srgb>) -> [u8; 4] {
+    let [r, g, b, a] = color.premultiply().components;
+    let to_u8 = |v: f32| (v * 255.0 + 0.5) as u8;
+    [to_u8(r), to_u8(g), to_u8(b), to_u8(a)]
+}
+
+/// Composite the pixels `tint * a` (per channel `(t * a + 255) >> 8`) with the coverages `a` of
+/// `src` over the RGBA8 pixels of `dst`, exactly as vello_cpu paints, tints and composites a
+/// coverage mask. With `tint_a` the alpha of the tinted pixel and `s` its channel:
+///
+/// - In the 4x4 pixel tiles that the rectangle of the glyph covers completely (`masked` is
+///   `false`): `dst = ((dst * (255 - tint_a) + 255) >> 8) + s`.
+/// - In the tiles that it only touches, which vello_cpu composites with a mask value of 255 for
+///   the pixels inside (`masked`): `dst = (dst * (255 - tint_a) + s * 255 + 255) >> 8`.
+///
+/// The two differ by one in some pixels, unless the tint is black. The tint must be
+/// premultiplied (no channel above the alpha).
+#[inline(always)]
+fn composite_tinted(dst: &mut [u8], src: &[u8], tint: [u8; 4], masked: bool) {
+    const LANES: u32 = 0x00FF_00FF;
+    let t = u32::from_le_bytes(tint);
+    let (t_rb, t_ga) = (t & LANES, (t >> 8) & LANES);
+    for (px, &a) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+        let a = u32::from(a);
+        // The tinted source pixel, channels in the lanes of red/blue and green/alpha.
+        let s_rb = ((t_rb * a + LANES) >> 8) & LANES;
+        let s_ga = ((t_ga * a + LANES) >> 8) & LANES;
+        let inv = 255 - (s_ga >> 16);
+        let p = u32::from_le_bytes(*px);
+        let (rb, ga) = if masked {
+            (
+                (((p & LANES) * inv + s_rb * 255 + LANES) >> 8) & LANES,
+                ((((p >> 8) & LANES) * inv + s_ga * 255 + LANES) >> 8) & LANES,
+            )
+        } else {
+            // Adding in lanes, wrapping per byte like the `u8` addition.
+            let d_rb = (((p & LANES) * inv + LANES) >> 8) & LANES;
+            let d_ga = ((((p >> 8) & LANES) * inv + LANES) >> 8) & LANES;
+            ((d_rb + s_rb) & LANES, (d_ga + s_ga) & LANES)
+        };
+        *px = (rb | (ga << 8)).to_le_bytes();
+    }
+}
+
+/// Composite the premultiplied pixels `(0, 0, 0, a)` with the coverages `a` of `src` over the RGBA8
+/// pixels of `dst`, 4 pixels at a time via SIMD plus a scalar tail, bit-identical to
+/// [`composite_pixels`].
+#[inline(always)]
+fn composite_pixels_simd<S: Simd>(simd: S, dst: &mut [u8], src: &[u8]) {
+    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<16>();
+    let (src_chunks, src_tail) = src.as_chunks::<4>();
+    if !dst_chunks.is_empty() {
+        let splat_255 = u8x16::splat(simd, 255);
+        let alpha_mask = u32x4::splat(simd, u32::from_ne_bytes([0, 0, 0, 255])).to_bytes();
+        let c255 = u16x8::splat(simd, 255);
+        for (dst16, src4) in dst_chunks.iter_mut().zip(src_chunks) {
+            let cov = u32x4::from_slice(
+                simd,
+                &[
+                    u32::from(src4[0]) * 0x0101_0101,
+                    u32::from(src4[1]) * 0x0101_0101,
+                    u32::from(src4[2]) * 0x0101_0101,
+                    u32::from(src4[3]) * 0x0101_0101,
+                ],
+            )
+            .to_bytes();
+            let inv = splat_255 - cov;
+            let src_a = cov & alpha_mask;
+            let d = u8x16::from_slice(simd, dst16);
+            let (d_lo, d_hi) = d.widen();
+            let (i_lo, i_hi) = inv.widen();
+            let r_lo = (d_lo * i_lo + c255) >> 8;
+            let r_hi = (d_hi * i_hi + c255) >> 8;
+            let out = r_lo.narrow(r_hi) + src_a;
+            out.store_slice(dst16);
+        }
+    }
+    if !src_tail.is_empty() {
+        composite_pixels(dst_tail, src_tail);
     }
 }
 
@@ -282,18 +452,70 @@ impl Renderer<'_> {
 /// `dst = (dst * (255 - a) + 255) >> 8 + src`.
 #[inline(always)]
 fn composite_pixels(dst: &mut [u8], src: &[u8]) {
+    // Both channel pairs of a pixel are multiplied at once in 16-bit lanes of a `u32`: every lane
+    // product plus 255 is at most 65280, so no lane carries into its neighbour.
+    const LANES: u32 = 0x00FF_00FF;
     for (px, &a) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-        let inv = 255 - u16::from(a);
-        for (i, c) in px.iter_mut().enumerate() {
-            let add = if i == 3 { a } else { 0 };
-            *c = (((u16::from(*c) * inv + 255) >> 8) as u8).wrapping_add(add);
-        }
+        let inv = 255 - u32::from(a);
+        let p = u32::from_le_bytes(*px);
+        let rb = (((p & LANES) * inv + LANES) >> 8) & LANES;
+        let ga = ((((p >> 8) & LANES) * inv + LANES) >> 8) & LANES;
+        // Red and blue are lanes 0 and 2; green and alpha are lanes 0 and 2 of the shifted pixel.
+        // The coverage is added to the alpha byte with wrapping, as the per-channel form does.
+        let alpha = ((ga >> 16) as u8).wrapping_add(a);
+        let ga = (ga & 0xFF) | (u32::from(alpha) << 16);
+        *px = (rb | (ga << 8)).to_le_bytes();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::composite_pixels;
+    use super::{composite_pixels, composite_pixels_simd, composite_tinted};
+    use fearless_simd::{Level, dispatch};
+
+    /// The tinted compositing against the per-channel formulas written out, for arbitrary
+    /// premultiplied tints, coverages and destination pixels.
+    #[test]
+    fn tinted_matches_per_channel_formulas() {
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        };
+        for round in 0..600 {
+            let alpha = if round % 3 == 0 { 255 } else { next() };
+            let tint = [0, 0, 0, alpha].map(|_| 0u8);
+            let mut tint = tint;
+            tint[3] = alpha;
+            for c in &mut tint[..3] {
+                *c = (u16::from(next()) * u16::from(alpha) / 255) as u8;
+            }
+            let len = round % 37;
+            let dst: Vec<u8> = (0..len * 4).map(|_| next()).collect();
+            let src: Vec<u8> = (0..len)
+                .map(|i| [0, 255, next()][(i + round) % 3])
+                .collect();
+            for masked in [false, true] {
+                let mut got = dst.clone();
+                composite_tinted(&mut got, &src, tint, masked);
+                for (i, &a) in src.iter().enumerate() {
+                    let s: Vec<u16> = tint
+                        .iter()
+                        .map(|&t| (u16::from(t) * u16::from(a) + 255) >> 8)
+                        .collect();
+                    for ch in 0..4 {
+                        let c = u16::from(dst[i * 4 + ch]);
+                        let expected = if masked {
+                            ((c * (255 - s[3]) + s[ch] * 255 + 255) >> 8) as u8
+                        } else {
+                            (((c * (255 - s[3]) + 255) >> 8) as u8).wrapping_add(s[ch] as u8)
+                        };
+                        assert_eq!(got[i * 4 + ch], expected, "masked={masked} tint={tint:?}");
+                    }
+                }
+            }
+        }
+    }
 
     /// Every coverage over every channel value, against vello_cpu's formula written out.
     #[test]
@@ -304,6 +526,34 @@ mod tests {
                 composite_pixels(&mut px, &[a as u8]);
                 let expected = ((c * (255 - a) + 255) >> 8) as u8;
                 assert_eq!(px, [expected, expected, expected, 255], "a={a} c={c}");
+            }
+        }
+    }
+
+    /// Arbitrary pixels (including non-opaque ones), runs of any length, against the per-channel
+    /// formula written out.
+    #[test]
+    fn composite_runs_match_per_channel_formula() {
+        let mut seed = 0x1234_5678_u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        };
+        for len in 0..40 {
+            let dst: Vec<u8> = (0..len * 4).map(|_| next()).collect();
+            let src: Vec<u8> = (0..len).map(|_| next()).collect();
+            let mut got = dst.clone();
+            composite_pixels(&mut got, &src);
+            let mut got_simd = dst.clone();
+            dispatch!(Level::new(), simd => composite_pixels_simd(simd, &mut got_simd, &src));
+            assert_eq!(got_simd, got, "simd len={len}");
+            for (i, &a) in src.iter().enumerate() {
+                for ch in 0..4 {
+                    let c = u16::from(dst[i * 4 + ch]);
+                    let add = if ch == 3 { a } else { 0 };
+                    let expected = (((c * (255 - u16::from(a)) + 255) >> 8) as u8).wrapping_add(add);
+                    assert_eq!(got[i * 4 + ch], expected, "len={len} px={i} ch={ch}");
+                }
             }
         }
     }

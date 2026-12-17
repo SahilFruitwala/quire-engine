@@ -8,7 +8,9 @@ use crate::ops::{
     Metadata, OutlineItem, SaveOptions, metadata_to_json, outline_to_json, search_matches_to_json,
 };
 use crate::text::text_items_to_json;
-use crate::{Document, EngineError, ImageOptions, RedactOptions, RenderedPage, TargetOptions};
+use crate::{
+    Document, EngineError, ImageOptions, RedactOptions, RenderBuffer, RenderedPage, TargetOptions,
+};
 
 fn to_js_err(err: EngineError) -> JsValue {
     JsValue::from_str(&format!("{}:{}", err.code(), err))
@@ -73,17 +75,17 @@ pub struct WasmDocument {
     inner: Document,
     /// Reusable RGBA8 output buffer for `renderToBuffer`. JS reads it in place through WASM memory,
     /// so the allocation lives here (safe Rust) rather than in a JS-owned array.
-    render_buf: Vec<u8>,
+    render_buf: RenderBuffer,
 }
 
 #[wasm_bindgen]
 impl WasmDocument {
     #[wasm_bindgen(constructor)]
-    pub fn open(data: &[u8], password: Option<String>) -> Result<WasmDocument, JsValue> {
-        let doc = Document::open(data.to_vec(), password.as_deref()).map_err(to_js_err)?;
+    pub fn open(data: Vec<u8>, password: Option<String>) -> Result<WasmDocument, JsValue> {
+        let doc = Document::open(data, password.as_deref()).map_err(to_js_err)?;
         Ok(WasmDocument {
             inner: doc,
-            render_buf: Vec::new(),
+            render_buf: RenderBuffer::new(),
         })
     }
 
@@ -136,11 +138,11 @@ impl WasmDocument {
         }
         let (width, height) = self
             .inner
-            .render_into(page, dpi, &mut self.render_buf)
+            .render_into_buffer(page, dpi, &mut self.render_buf)
             .map_err(to_js_err)?;
         Ok(Box::new([
-            self.render_buf.as_ptr() as usize as u32,
-            self.render_buf.len() as u32,
+            self.render_buf.data.as_ptr() as usize as u32,
+            self.render_buf.data.len() as u32,
             width,
             height,
         ]))
@@ -156,7 +158,7 @@ impl WasmDocument {
     /// Free the reusable render buffer (the next `renderToBuffer` allocates a new one).
     #[wasm_bindgen(js_name = releaseRenderBuffer)]
     pub fn release_render_buffer(&mut self) {
-        self.render_buf = Vec::new();
+        self.render_buf.release();
     }
 
     /// Drop the document's cached fonts, glyphs and text boxes (see `Document::clear_cache`).
@@ -718,11 +720,11 @@ impl WasmMerger {
     #[wasm_bindgen(js_name = addBytes)]
     pub fn add_bytes(
         &mut self,
-        data: &[u8],
+        data: Vec<u8>,
         password: Option<String>,
         pages: Option<Vec<u32>>,
     ) -> Result<(), JsValue> {
-        let doc = Document::open(data.to_vec(), password.as_deref()).map_err(to_js_err)?;
+        let doc = Document::open(data, password.as_deref()).map_err(to_js_err)?;
         let sel = pages.map(|v| v.into_iter().map(|p| p as usize).collect());
         self.docs.push((doc, sel));
         Ok(())

@@ -622,13 +622,18 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
         && let TargetInit::Clear(color) = target_init
         && let Some(px) = T::solid_rgba8(color)
     {
-        fill_region_solid(region, px);
+        // quire patch: a row that already holds the color (see `track`) is not written again.
+        if !crate::track::clear_row(region.row_idx, px) {
+            fill_region_solid(region, px);
+        }
         return;
     }
     // quire patch: drawing over the target, a row without commands leaves it as it is.
     if !has_cmds && matches!(target_init, TargetInit::SrcOver) && !root_is_blend_target {
         return;
     }
+    // quire patch: from here on the row is written to.
+    crate::track::dirty_row(region.row_idx);
     let isolate_bg = root_is_blend_target
         && has_cmds
         && match target_init {
@@ -753,6 +758,26 @@ fn fill_region_solid(region: &mut Region<'_>, px: [u8; 4]) {
     }
 }
 
+/// Reusable scratch buffers for [`Fine`] across renders (quire patch).
+#[derive(Debug)]
+pub(crate) struct FineScratch<N: Numeric> {
+    blend_buffers: Vec<Vec<N>>,
+    buffer_pool: VecPool<N>,
+    paint_buf: Vec<N>,
+    f32_buf: Vec<f32>,
+}
+
+impl<N: Numeric> Default for FineScratch<N> {
+    fn default() -> Self {
+        Self {
+            blend_buffers: vec![Vec::new()],
+            buffer_pool: VecPool::new(false),
+            paint_buf: Vec::new(),
+            f32_buf: Vec::new(),
+        }
+    }
+}
+
 /// Fine rasterizer for processing strip rows at the pixel level.
 #[derive(Debug)]
 #[doc(hidden)]
@@ -784,16 +809,39 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
     /// Initializes all scratch buffers and sets up the initial blend buffer.
     #[doc(hidden)]
     pub fn new(simd: S, buffer_width: u16) -> Self {
+        Self::from_scratch(simd, buffer_width, FineScratch::default())
+    }
+
+    pub(crate) fn from_scratch(
+        simd: S,
+        buffer_width: u16,
+        mut scratch: FineScratch<T::Numeric>,
+    ) -> Self {
         let scratch_len = usize::from(buffer_width) * TILE_HEIGHT_COMPONENTS;
+        if scratch.blend_buffers.is_empty() {
+            scratch.blend_buffers.push(Vec::new());
+        } else {
+            scratch.blend_buffers.truncate(1);
+        }
+        scratch.blend_buffers[0].resize(scratch_len, T::Numeric::ZERO);
         Self {
             simd,
             buffer_span: TileAlignedSpan::try_from(Span::new(0, buffer_width)).unwrap(),
-            blend_buffers: vec![vec![T::Numeric::ZERO; scratch_len]],
-            buffer_pool: VecPool::new(false),
-            paint_buf: Vec::new(),
-            f32_buf: Vec::new(),
+            blend_buffers: scratch.blend_buffers,
+            buffer_pool: scratch.buffer_pool,
+            paint_buf: scratch.paint_buf,
+            f32_buf: scratch.f32_buf,
             row_y: 0,
             origin: (0, 0),
+        }
+    }
+
+    pub(crate) fn into_scratch(self) -> FineScratch<T::Numeric> {
+        FineScratch {
+            blend_buffers: self.blend_buffers,
+            buffer_pool: self.buffer_pool,
+            paint_buf: self.paint_buf,
+            f32_buf: self.f32_buf,
         }
     }
 
@@ -1035,24 +1083,19 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         let width = span.pixel_width();
         let target = self.blend_buffers.last_mut().unwrap();
         let target = &mut target[Self::scratch_range(span)];
-        let y = u32::from(row_y) + u32x4::from_slice(self.simd, &[0, 1, 2, 3]);
-        let iter = (x..x.saturating_add(width)).map(|x| {
-            let x_in_range = x < mask.width();
 
-            macro_rules! sample {
-                ($idx:expr) => {
-                    if x_in_range && (y[$idx] as u16) < mask.height() {
-                        mask.sample(x, y[$idx] as u16)
-                    } else {
-                        0
-                    }
-                };
+        // Flat mask areas are common. Multiplying by 255 changes nothing, and by 0 clears.
+        match mask.uniform4(x, width, row_y) {
+            Some(255) => return,
+            Some(0) => {
+                target.fill(T::Numeric::ZERO);
+                return;
             }
+            _ => {}
+        }
 
-            let s1 = sample!(0);
-            let s2 = sample!(1);
-            let s3 = sample!(2);
-            let s4 = sample!(3);
+        let iter = (x..x.saturating_add(width)).map(|x| {
+            let [s1, s2, s3, s4] = mask.column4(x, row_y, 0);
 
             let samples = u8x16::from_slice(
                 self.simd,

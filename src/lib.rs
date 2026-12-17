@@ -33,6 +33,7 @@ use hayro::hayro_syntax::LoadPdfError;
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::vello_cpu::track::CleanRows;
 use hayro::vello_cpu::{RenderContext, Resources};
 use hayro::{DirectTarget, RenderSettings};
 
@@ -137,6 +138,33 @@ struct Raster {
     resources: Resources,
 }
 
+/// A reusable RGBA8 output buffer for [`Document::render_into_buffer`].
+#[derive(Debug, Default)]
+pub struct RenderBuffer {
+    /// The pixels of the last render. Do not modify between renders, or call
+    /// [`RenderBuffer::invalidate`] afterwards.
+    pub data: Vec<u8>,
+    clean: CleanRows,
+}
+
+impl RenderBuffer {
+    /// An empty buffer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forget which rows are known to be the background (the next render fills everything).
+    pub fn invalidate(&mut self) {
+        self.clean.invalidate();
+    }
+
+    /// Release the pixels' memory.
+    pub fn release(&mut self) {
+        self.data = Vec::new();
+        self.clean = CleanRows::new();
+    }
+}
+
 impl Document {
     /// Open a PDF from raw bytes, optionally supplying a user/owner password.
     pub fn open(data: Vec<u8>, password: Option<&str>) -> Result<Self, EngineError> {
@@ -236,10 +264,36 @@ impl Document {
         dpi: f32,
         buf: &mut Vec<u8>,
     ) -> Result<(u32, u32), EngineError> {
+        self.render_into_tracked(page_index, dpi, buf, None)
+    }
+
+    /// Like [`Document::render_into`], into a [`RenderBuffer`] that remembers which rows of its
+    /// pixels are still the white background after the last render. Rows that were white and that
+    /// the new page does not draw on are not cleared again, which saves most of the fill when many
+    /// mostly blank pages are rendered in a row. The pixels are identical to a full render. The
+    /// buffer's `data` must not be modified between renders (use [`RenderBuffer::invalidate`] if it
+    /// was).
+    pub fn render_into_buffer(
+        &self,
+        page_index: usize,
+        dpi: f32,
+        buf: &mut RenderBuffer,
+    ) -> Result<(u32, u32), EngineError> {
+        let RenderBuffer { data, clean } = buf;
+        self.render_into_tracked(page_index, dpi, data, Some(clean))
+    }
+
+    fn render_into_tracked(
+        &self,
+        page_index: usize,
+        dpi: f32,
+        buf: &mut Vec<u8>,
+        mut clean: Option<&mut CleanRows>,
+    ) -> Result<(u32, u32), EngineError> {
         let (target_w, target_h) = self.render_size(page_index, dpi)?;
         self.cell.with_dependent(|pdf, caches| {
             let pages = pdf.pages();
-            let page = pages.get(page_index).ok_or(EngineError::PageOutOfRange {
+            let page = pages.get(page_index).ok_or_else(|| EngineError::PageOutOfRange {
                 page: page_index,
                 count: pages.len(),
             })?;
@@ -272,8 +326,31 @@ impl Document {
                 * page.initial_transform(true).to_kurbo();
 
             let len = target_w as usize * target_h as usize * 4;
-            // `resize` only writes the bytes beyond the old length; the rasterizer overwrites the rest.
-            buf.resize(len, 0);
+            let old_len = buf.len();
+            // A buffer whose length does not match the target holds nothing reusable.
+            if let Some(c) = clean.as_deref_mut() {
+                if old_len != len {
+                    c.invalidate();
+                }
+                c.begin_page(w16, h16);
+            }
+            let precleared = if old_len == 0 {
+                buf.resize(len, 255);
+                if let Some(c) = clean.as_deref_mut() {
+                    c.mark_all_clean([255, 255, 255, 255]);
+                }
+                true
+            } else if old_len < len {
+                buf.fill(255);
+                buf.resize(len, 255);
+                if let Some(c) = clean.as_deref_mut() {
+                    c.mark_all_clean([255, 255, 255, 255]);
+                }
+                true
+            } else {
+                buf.resize(len, 0);
+                false
+            };
             // hayro renders into `buf` itself: it composites opaque black glyphs straight into it
             // and renders the rest of the page around them (see `DirectTarget`).
             caches.render.with_page(|cache| {
@@ -290,9 +367,14 @@ impl Document {
                         height: h16,
                         resources: &mut raster.resources,
                         background: WHITE,
+                        clean: clean.as_deref_mut(),
+                        precleared,
                     },
                 );
             });
+            if let Some(c) = clean.as_deref_mut() {
+                c.end_page();
+            }
             *self.raster.borrow_mut() = Some(raster);
             Ok((target_w, target_h))
         })
@@ -604,7 +686,7 @@ impl Document {
     ) -> Result<Vec<text::PositionedTextItem>, EngineError> {
         self.cell.with_dependent(|pdf, caches| {
             let pages = pdf.pages();
-            let page = pages.get(page_index).ok_or(EngineError::PageOutOfRange {
+            let page = pages.get(page_index).ok_or_else(|| EngineError::PageOutOfRange {
                 page: page_index,
                 count: pages.len(),
             })?;
@@ -619,7 +701,7 @@ impl Document {
         page_index: usize,
     ) -> Result<&hayro::hayro_syntax::page::Page<'_>, EngineError> {
         let pages = self.pdf().pages();
-        pages.get(page_index).ok_or(EngineError::PageOutOfRange {
+        pages.get(page_index).ok_or_else(|| EngineError::PageOutOfRange {
             page: page_index,
             count: pages.len(),
         })

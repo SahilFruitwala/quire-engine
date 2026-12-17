@@ -46,7 +46,7 @@ use hayro_interpret::{ClipPath, interpret_page};
 use kurbo::{Affine, BezPath, Rect};
 use pic_scale::Scaler;
 use rustc_hash::FxHashMap;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
@@ -77,7 +77,8 @@ pub(crate) struct GlobalState {
     outline_cache: Rc<RefCell<OutlineCache>>,
     glyph_cache: Rc<RefCell<GlyphCache>>,
     hinting_cache: HintingCache,
-    scaler: Scaler,
+    glyph_memo: Rc<RefCell<GlyphMemo>>,
+    scaler: OnceCell<Scaler>,
     force_image_interpolation: bool,
     aliasing_threshold: Option<u8>,
     hinting: bool,
@@ -91,12 +92,19 @@ impl GlobalState {
             outline_cache: cache.outline_cache.clone(),
             glyph_cache: cache.glyph_cache.clone(),
             hinting_cache: cache.hinting_cache.clone(),
-            scaler: Scaler::new(image::RESAMPLING_FUNCTION),
+            glyph_memo: cache.glyph_memo.clone(),
+            scaler: OnceCell::new(),
             force_image_interpolation: settings.force_image_interpolation,
             aliasing_threshold: settings.aliasing_threshold,
             hinting: settings.hinting,
             glyph_caching: settings.glyph_caching,
         }
+    }
+
+    #[inline]
+    pub(crate) fn scaler(&self) -> &Scaler {
+        self.scaler
+            .get_or_init(|| Scaler::new(image::RESAMPLING_FUNCTION))
     }
 }
 
@@ -122,6 +130,9 @@ pub(crate) struct Renderer<'r> {
     pub(crate) direct: Option<&'r mut dyn direct::DirectOps>,
     /// `Some(false)` while glyphs may be drawn directly.
     pub(crate) direct_disabled: Option<bool>,
+    /// Reusable render context and resources for soft masks on this page.
+    pub(crate) mask_ctx: Option<RenderContext>,
+    pub(crate) mask_resources: Option<vello_cpu::Resources>,
 }
 
 impl<'r> Renderer<'r> {
@@ -140,6 +151,8 @@ impl<'r> Renderer<'r> {
             clips: Vec::new(),
             direct: None,
             direct_disabled: None,
+            mask_ctx: None,
+            mask_resources: None,
         }
     }
 
@@ -243,6 +256,7 @@ pub struct RenderCache<'a> {
     pub(crate) outline_cache: Rc<RefCell<OutlineCache>>,
     pub(crate) glyph_cache: Rc<RefCell<GlyphCache>>,
     pub(crate) hinting_cache: HintingCache,
+    pub(crate) glyph_memo: Rc<RefCell<GlyphMemo>>,
 }
 
 impl<'a> RenderCache<'a> {
@@ -253,6 +267,7 @@ impl<'a> RenderCache<'a> {
             outline_cache: Rc::new(RefCell::new(FxHashMap::default())),
             glyph_cache: Rc::new(RefCell::new(GlyphCache::default())),
             hinting_cache: HintingCache::new(),
+            glyph_memo: Rc::new(RefCell::new(GlyphMemo::default())),
         }
     }
 }
@@ -500,6 +515,7 @@ fn render_page_with<'a>(
 
     let global = GlobalState::new(cache, render_settings);
     let mut device = Renderer::new(ctx, &global);
+    device.glyph_memo = core::mem::take(&mut *global.glyph_memo.borrow_mut());
     device.opaque_target = opaque_target;
     if let Some(direct) = direct {
         device.direct = Some(direct);
@@ -526,7 +542,9 @@ fn render_page_with<'a>(
     }
 
     let used = device.direct.as_deref_mut().is_some_and(|d| d.flags().used);
-    (device.batched_glyphs || used) && device.blend_seen
+    let redo = (device.batched_glyphs || used) && device.blend_seen;
+    *global.glyph_memo.borrow_mut() = device.glyph_memo;
+    redo
 }
 
 #[doc(hidden)]

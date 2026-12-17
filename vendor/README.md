@@ -24,6 +24,7 @@ diff -ru ~/.cargo/registry/src/index.crates.io-*/hayro-0.10.0 vendor/hayro
 | hayro | 0.10.0 | `3edadef18b22fa36c9e836306beac99282fa1ff7` (LaurenzV/hayro) |
 | hayro-font | 0.6.0 | `3edadef18b22fa36c9e836306beac99282fa1ff7` (LaurenzV/hayro) |
 | hayro-interpret | 0.10.0 | `3edadef18b22fa36c9e836306beac99282fa1ff7` (LaurenzV/hayro) |
+| hayro-syntax | 0.10.0 | `3edadef18b22fa36c9e836306beac99282fa1ff7` (LaurenzV/hayro) |
 | vello_common | 0.4.0 | `b7e8f523b45c07a5edb806bb7241ef5afe34a882` (linebender/vello) |
 | vello_cpu | 0.4.0 | `b7e8f523b45c07a5edb806bb7241ef5afe34a882` (linebender/vello) |
 
@@ -362,3 +363,21 @@ vello_cpu 0.4's masked fill (`fine/lowp/mod.rs` `blend`): it samples the mask on
 with bounds checks (about 28% of the time of a 150 dpi test page in WASM) and takes the generic
 blend path instead of the plain alpha composite path used without a mask. Making that exact
 (byte-identical) needs care, so it was left alone.
+
+## hayro-syntax patch
+
+`Pages` walks the page tree lazily: leaves are found, and their `Page` built, only as far as a caller
+asks (`get`, `iter`); `len` walks the rest. Results are identical to the eager walk (same order,
+inheritance, cycle and leniency rules, `/Count` is still ignored). `Pages` no longer derefs to a
+slice; it offers `get`, `len`, `is_empty`, `first`, `last`, `iter` and `Index<usize>`.
+
+## Masked draws, faster (vello_common `src/mask.rs`; vello_cpu `src/fine/`)
+
+Byte-identical speedups for soft-masked draws: `Mask::from_pixmap_window` applies a transfer
+function by looking a value up only when it changes along a row (masks are mostly runs);
+`Fine::blend` (lowp) reads the mask 16 columns at a time with SIMD zips instead of 8 bounds-checked
+byte loads per two columns (`Mask::rows16`, `column4`), skips 8-pixel groups whose mask is all zero
+(`(255 * bg + 255) >> 8 == bg`, so the result is the background), and inlines the `SrcOver`
+composite with a mask (`compose::src_over_masked`, the same operations as `ComposeExt::compose`).
+`Fine::mask` (layers) returns early when the mask over the span is all 255 or all 0
+(`Mask::uniform4`). `tests/soft_mask_timing.rs` is an ignored timing probe.
