@@ -39,8 +39,12 @@ pub(crate) fn append_text_string<'a>(
 
     let visible = show_glyphs && ctx.ocg_state.is_visible();
     let unit_scale = 1.0 / UNITS_PER_EM as f64;
-    let base_temp = if visible {
-        Some(ctx.text_state().temp_transform() * Affine::scale(unit_scale))
+    // `temp_transform` depends only on text state that does not change while the string's glyphs
+    // are appended, so compute it once. Keep the original multiplication order
+    // `(text_matrix * temp) * unit_scale`: floating-point matrix products are not associative, and
+    // reassociating them can move a glyph by one subpixel bucket and change rendered pixels.
+    let temp_transform = if visible {
+        Some(ctx.text_state().temp_transform())
     } else {
         None
     };
@@ -50,10 +54,11 @@ pub(crate) fn append_text_string<'a>(
         let code = font.read_code(bytes, cur_idx);
         cur_idx += code.len as usize;
 
-        if let Some(base_temp) = base_temp {
+        if let Some(temp_transform) = temp_transform {
             let origin_displacement = font.origin_displacement(code);
             let glyph_id = font.map_code(code);
-            let mut transform = ctx.text_state().text_matrix * base_temp;
+            let mut transform =
+                ctx.text_state().text_matrix * temp_transform * Affine::scale(unit_scale);
             if origin_displacement.x != 0.0 || origin_displacement.y != 0.0 {
                 transform *= Affine::translate(origin_displacement);
             }

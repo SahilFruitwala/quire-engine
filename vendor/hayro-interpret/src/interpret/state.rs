@@ -205,9 +205,6 @@ impl<'a> TextState<'a> {
         self.text_matrix *= Affine::new([1.0, 0.0, 0.0, 1.0, tx as f64, ty as f64]);
     }
 
-    pub(crate) fn full_transform(&self) -> Affine {
-        self.text_matrix * self.temp_transform()
-    }
 }
 
 impl Default for TextState<'_> {

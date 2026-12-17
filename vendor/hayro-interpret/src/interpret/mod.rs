@@ -6,7 +6,7 @@ use crate::device::Device;
 use crate::interpret::path::{
     close_path, end_path, fill_path, fill_path_impl, fill_stroke_path, stroke_path,
 };
-use crate::interpret::state::handle_gs;
+use crate::interpret::state::{TextStateFont, handle_gs};
 use crate::interpret::text::TextRenderingMode;
 use crate::pattern::{Pattern, ShadingPattern};
 use crate::shading::Shading;
@@ -185,7 +185,7 @@ pub fn interpret<'a>(
     device: &mut impl Device<'a>,
 ) {
     let num_states = context.num_states();
-    let mut font_cache = FxHashMap::<Name<'a>, Option<crate::interpret::state::TextStateFont<'a>>>::default();
+    let mut font_cache = FxHashMap::<Name<'a>, Option<TextStateFont<'a>>>::default();
 
     context.save_state();
 
