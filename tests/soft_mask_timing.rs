@@ -268,3 +268,54 @@ fn spin_page_fill() {
         let _ = doc.render(0, 150.0).unwrap();
     }
 }
+
+/// Writes the synthetic soft mask PDFs to `$QUIRE_SMASK_DUMP` for external (wasm) loops.
+#[test]
+#[ignore]
+fn dump_pdfs() {
+    let dir = std::env::var("QUIRE_SMASK_DUMP").expect("QUIRE_SMASK_DUMP");
+    let objs = objects();
+    let res = resources();
+    let page_fill = format!("{BACKGROUND}\nq /M1 gs 0.1 0.3 0.8 rg 0 0 612 792 re f Q");
+    std::fs::write(format!("{dir}/page_fill.pdf"), pdf(&objs, &page_fill, &res)).unwrap();
+    let all: Vec<String> = OBJECTS
+        .iter()
+        .map(|(_, content)| format!("q /M1 gs {content} Q"))
+        .collect();
+    let content = format!("{BACKGROUND}\n{}", all.join("\n"));
+    std::fs::write(format!("{dir}/objects.pdf"), pdf(&objs, &content, &res)).unwrap();
+    std::fs::write(format!("{dir}/bg.pdf"), pdf(&objs, BACKGROUND, &res)).unwrap();
+}
+
+#[test]
+#[ignore]
+fn dump_light_pdf() {
+    let dir = std::env::var("QUIRE_SMASK_DUMP").expect("QUIRE_SMASK_DUMP");
+    let content = format!(
+        "{BACKGROUND}\nq /M1 gs 0.8 0.1 0.2 rg 200 300 60 40 re f 0.1 0.6 0.2 rg 60 60 120 300 re f Q"
+    );
+    std::fs::write(format!("{dir}/light.pdf"), pdf(&objects(), &content, &resources())).unwrap();
+}
+
+/// Alternating masked renders of different sizes on long-lived documents must give the same
+/// bytes as a fresh document each time (no state leaks between renders through reused buffers).
+#[test]
+fn alternating_masked_renders_match_fresh_documents() {
+    let objs = objects();
+    let res = resources();
+    let full = format!("{BACKGROUND}\nq /M1 gs 0.1 0.3 0.8 rg 0 0 612 792 re f Q");
+    let small = format!("{BACKGROUND}\nq /M2 gs 0.8 0.1 0.2 rg 200 300 60 40 re f Q");
+    let pdfs = [pdf(&objs, &full, &res), pdf(&objs, &small, &res)];
+    let long: Vec<Document> = pdfs
+        .iter()
+        .map(|p| Document::open(p.clone(), None).unwrap())
+        .collect();
+    for round in 0..3 {
+        for (i, dpi) in [(0, 150.0), (1, 36.0), (0, 72.0), (1, 150.0), (0, 36.0)] {
+            let fresh = Document::open(pdfs[i].clone(), None).unwrap();
+            let want = fresh.render(0, dpi).unwrap().rgba;
+            let got = long[i].render(0, dpi).unwrap().rgba;
+            assert!(want == got, "round {round} pdf {i} dpi {dpi} differs");
+        }
+    }
+}
