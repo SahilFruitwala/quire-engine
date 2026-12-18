@@ -93,7 +93,8 @@ function renderQuire(quire, bytes, dpi, maxPages) {
   try {
     const n = Math.min(maxPages, doc.pageCount);
     for (let i = 0; i < n; i++) {
-      const page = doc.render(i, dpi);
+      // renderView returns a view into WASM memory (no pixel copy), like MuPDF's pix.getPixels() below.
+      const page = doc.renderView(i, dpi);
       sink ^= page.data[0] ?? 0;
       sink ^= page.width ^ page.height;
     }
