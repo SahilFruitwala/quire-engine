@@ -148,13 +148,19 @@ fn encrypt(data: &[u8], mut r: u16) -> Vec<u8> {
 /// A small Type1 font program with glyphs `A`, `B`, `C` and `D` of different shapes, and the
 /// lengths of its clear, encrypted and trailer parts.
 fn type1_program() -> (Vec<u8>, usize, usize, usize) {
+    type1_program_with(700)
+}
+
+/// The test font, with glyphs `height` units tall: programs with different heights have the same
+/// glyph names, widths and codes, and different outlines.
+fn type1_program_with(height: i32) -> (Vec<u8>, usize, usize, usize) {
     let glyphs: [(&str, Vec<u8>); 5] = [
         (".notdef", charstring(500, (0, 0), &[])),
         (
             "A",
-            charstring(600, (60, 0), &[(480, 0), (0, 700), (-480, 0)]),
+            charstring(600, (60, 0), &[(480, 0), (0, height), (-480, 0)]),
         ),
-        ("B", charstring(600, (40, 0), &[(520, 0), (-260, 700)])),
+        ("B", charstring(600, (40, 0), &[(520, 0), (-260, height)])),
         (
             "C",
             charstring(600, (100, 400), &[(400, 0), (0, 300), (-400, 0)]),
@@ -394,5 +400,83 @@ fn font_caches_do_not_leak_between_pages() {
             let hash = fnv1a(&doc.render(page, dpi).expect("render").rgba);
             assert_eq!(hash, fresh(page, dpi), "page {page} at {dpi} dpi");
         }
+    }
+}
+
+/// Two font programs with the same glyph names, codes and widths but different outlines, in one
+/// document: the caches of glyphs and of hinted outlines, which are keyed by font program, never
+/// give one font the glyphs of the other, whatever order the pages are drawn in.
+#[test]
+fn font_programs_with_equal_glyph_ids_do_not_share_glyphs() {
+    let build = |names: &[&str]| {
+        let mut objs = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), Vec::new()];
+        let mut fonts = String::new();
+        for (i, (name, height)) in [("/FA", 700), ("/FB", 380)].into_iter().enumerate() {
+            if !names.contains(&name) {
+                continue;
+            }
+            let (program, l1, l2, l3) = type1_program_with(height);
+            objs.push(stream(
+                &format!("/Length1 {l1} /Length2 {l2} /Length3 {l3}"),
+                &program,
+            ));
+            let file = objs.len();
+            objs.push(
+                format!(
+                    "<< /Type /FontDescriptor /FontName /QuireTest /Flags 32 \
+                     /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 1000 /Descent 0 \
+                     /CapHeight 700 /StemV 80 /FontFile {file} 0 R >>"
+                )
+                .into_bytes(),
+            );
+            objs.push(
+                format!(
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /QuireTest /FirstChar 64 \
+                     /LastChar 70 /Widths [500 600 600 600 600 600 500] \
+                     /FontDescriptor {} 0 R >>",
+                    objs.len()
+                )
+                .into_bytes(),
+            );
+            fonts.push_str(&format!("{name} {} 0 R ", objs.len()));
+            let _ = i;
+        }
+        // Pages that draw with one font each, in the order of `names`.
+        let resources = format!("<< /Font << {fonts} >> >>");
+        let mut kids = Vec::new();
+        for name in names {
+            let content = objs.len() + 2;
+            objs.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources {resources} \
+                     /Contents {content} 0 R >>"
+                )
+                .into_bytes(),
+            );
+            kids.push(format!("{} 0 R", objs.len()));
+            let text = format!("BT {name} 30 Tf 40 700 Td (@ABCD ABCD) Tj ET");
+            objs.push(stream("", text.as_bytes()));
+        }
+        objs[1] = format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            kids.len()
+        )
+        .into_bytes();
+        write_pdf(&objs)
+    };
+    let hash = |doc: &Document, page: usize, dpi: f32| fnv1a(&doc.render(page, dpi).expect("render").rgba);
+    let alone = |names: &[&str], dpi: f32| {
+        let doc = Document::open(build(names), None).expect("test pdf parses");
+        hash(&doc, 0, dpi)
+    };
+
+    for dpi in DPIS {
+        let (tall, short) = (alone(&["/FA"], dpi), alone(&["/FB"], dpi));
+        assert_ne!(tall, short, "the two programs draw different glyphs at {dpi} dpi");
+        // Both programs in one document, drawn in either order and again.
+        let doc = Document::open(build(&["/FB", "/FA", "/FB", "/FA"]), None).expect("test pdf parses");
+        let got: Vec<u64> = (0..4).map(|page| hash(&doc, page, dpi)).collect();
+        assert_eq!(got, [short, tall, short, tall], "at {dpi} dpi");
     }
 }

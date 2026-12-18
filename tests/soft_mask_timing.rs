@@ -255,3 +255,16 @@ fn soft_mask_timing() {
     });
     time_case("no_mask_baseline", &pdf(&objs, &content, &resources));
 }
+
+/// A masked full-page fill, rendered in a loop for a profiler:
+/// `cargo test --release --test soft_mask_timing spin_page_fill -- --ignored`.
+#[test]
+#[ignore]
+fn spin_page_fill() {
+    let content = format!("{BACKGROUND}\nq /M1 gs 0.1 0.3 0.8 rg 0 0 612 792 re f Q");
+    let doc = Document::open(pdf(&objects(), &content, &resources()), None).unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(7);
+    while std::time::Instant::now() < end {
+        let _ = doc.render(0, 150.0).unwrap();
+    }
+}

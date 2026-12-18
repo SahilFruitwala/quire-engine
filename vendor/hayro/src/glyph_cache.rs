@@ -224,11 +224,73 @@ impl GlyphBatch {
 /// The pixel position `(x, y)` of a glyph drawn with `transform`, and its sub-pixel offset.
 fn glyph_position(transform: Affine) -> (i32, i32, u8) {
     let [_, _, _, _, e, f] = transform.as_coeffs();
-    let steps = (e * SUBPIXEL_STEPS).round() as i64;
+    position(e, f)
+}
+
+/// [`glyph_position`] of a transform with the translation `(e, f)`.
+#[inline(always)]
+fn position(e: f64, f: f64) -> (i32, i32, u8) {
+    let steps = round_half_away(e * SUBPIXEL_STEPS) as i64;
     let x = steps.div_euclid(SUBPIXEL_STEPS as i64) as i32;
     let subpixel = steps.rem_euclid(SUBPIXEL_STEPS as i64) as u8;
-    let y = f.round() as i32;
+    let y = round_half_away(f) as i32;
     (x, y, subpixel)
+}
+
+/// `x.round()` (quire patch). WebAssembly has no instruction that rounds halves away from zero, so
+/// `f64::round` is a call into a software routine, which showed up in profiles of text pages
+/// (twice per glyph); there [`round_via_trunc`] is used instead.
+#[inline(always)]
+fn round_half_away(x: f64) -> f64 {
+    if cfg!(target_arch = "wasm32") {
+        round_via_trunc(x)
+    } else {
+        x.round()
+    }
+}
+
+/// `x.round()` from `trunc`, which WebAssembly does have. The fractional part `x - x.trunc()` is
+/// exact, so this equals `x.round()` for every `x`, including halves, negative numbers,
+/// infinities and NaN.
+#[inline(always)]
+fn round_via_trunc(x: f64) -> f64 {
+    let t = x.trunc();
+    if (x - t).abs() >= 0.5 {
+        t + 1.0_f64.copysign(x)
+    } else {
+        t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::round_via_trunc;
+
+    #[test]
+    fn round_via_trunc_is_round() {
+        let mut values = vec![
+            0.0, -0.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 0.49999999999999994, -0.49999999999999994,
+            0.5000000000000001, 4503599627370495.5, 4503599627370496.0, 9007199254740993.0,
+            f64::MAX, f64::MIN, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE, 1e-320,
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for _ in 0..200_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            // Positions in quarter pixels, offsets around halves, and arbitrary values.
+            values.push(((seed % 40_000) as f64 - 20_000.0) / 8.0);
+            values.push(((seed >> 20) % 4_000_000) as f64 / 4.0 - 500_000.0 + 1e-9);
+            values.push(f64::from_bits(seed));
+        }
+        for x in values {
+            let (a, b) = (round_via_trunc(x), x.round());
+            assert!(
+                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                "{x:e}: {a:e} against {b:e}"
+            );
+        }
+    }
 }
 
 /// What is known about the bitmap of a glyph at one sub-pixel offset.
@@ -357,7 +419,51 @@ impl GlobalState {
 
     /// Look up or populate `glyph_memo` for a filled glyph without cloning `Rc<BezPath>` or
     /// `Arc<CachedGlyph>` on cache hits.
+    ///
+    /// The common case, a glyph that was drawn like this before, needs one look at its entry and
+    /// is inlined into the glyph loop (quire patch); everything else is
+    /// [`Self::memo_glyph_place_slow`].
+    #[inline(always)]
     pub(crate) fn memo_glyph_place(
+        &self,
+        glyph_memo: &mut GlyphMemo,
+        outline: &OutlineGlyph,
+        id: u128,
+        transform: Affine,
+        hint: bool,
+    ) -> MemoPlace {
+        glyph_memo.ensure_init();
+        let [a, b, c, d, e, f] = transform.as_coeffs();
+        let linear = [a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()];
+        let index = GlyphMemo::index(id, &linear);
+
+        if let Some(entry) = &glyph_memo.entries[index]
+            && entry.id == id
+            && entry.hint == hint
+            && entry.linear == linear
+        {
+            // `fill_outline` rounds the vertical offset of hinted glyphs, and the position rounds
+            // it again, which changes nothing.
+            let (x, y, subpixel) = position(e, f);
+            match &entry.slots[usize::from(subpixel)] {
+                GlyphSlot::Glyph(_) => {
+                    return MemoPlace::Cached {
+                        entry_idx: index,
+                        subpixel,
+                        x,
+                        y,
+                    };
+                }
+                GlyphSlot::Empty => return MemoPlace::Empty,
+                GlyphSlot::Unknown | GlyphSlot::Uncached => {}
+            }
+        }
+
+        self.memo_glyph_place_slow(glyph_memo, outline, id, transform, hint)
+    }
+
+    #[inline(never)]
+    fn memo_glyph_place_slow(
         &self,
         glyph_memo: &mut GlyphMemo,
         outline: &OutlineGlyph,

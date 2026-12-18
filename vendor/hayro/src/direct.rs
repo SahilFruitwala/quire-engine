@@ -308,6 +308,27 @@ pub(crate) fn composite_cached_glyph<S: Simd>(
     let stride = tw as usize * 4;
     // A glyph that lies within the target (nearly all) needs no clipping of its runs.
     let inside = gx >= 0 && gy >= 0 && gr <= tw && gb <= th;
+    if inside && tint == BLACK_TINT {
+        // The common case, with one bounds check each for the destination and the coverage.
+        let base = gy as usize * stride + gx as usize * 4;
+        for run in glyph.runs() {
+            let len = usize::from(run.len);
+            let d0 = base + usize::from(run.y) * stride + usize::from(run.x) * 4;
+            let dst = &mut data[d0..d0 + len * 4];
+            if run.solid {
+                dst.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]);
+            } else {
+                let s0 = usize::from(run.y) * gw + usize::from(run.x);
+                let src = &coverage[s0..s0 + len];
+                if len < 4 {
+                    composite_pixels(dst, src);
+                } else {
+                    composite_pixels_simd(simd, dst, src);
+                }
+            }
+        }
+        return;
+    }
     for run in glyph.runs() {
         let y = gy + i32::from(run.y);
         let mut x0 = gx + i32::from(run.x);
@@ -458,6 +479,11 @@ fn composite_pixels(dst: &mut [u8], src: &[u8]) {
     for (px, &a) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
         let inv = 255 - u32::from(a);
         let p = u32::from_le_bytes(*px);
+        // Over opaque white (most text) the formula gives `(255 - a, 255 - a, 255 - a, 255)`.
+        if p == u32::MAX {
+            *px = (0xFF00_0000 | inv * 0x0001_0101).to_le_bytes();
+            continue;
+        }
         let rb = (((p & LANES) * inv + LANES) >> 8) & LANES;
         let ga = ((((p >> 8) & LANES) * inv + LANES) >> 8) & LANES;
         // Red and blue are lanes 0 and 2; green and alpha are lanes 0 and 2 of the shifted pixel.
@@ -526,6 +552,30 @@ mod tests {
                 composite_pixels(&mut px, &[a as u8]);
                 let expected = ((c * (255 - a) + 255) >> 8) as u8;
                 assert_eq!(px, [expected, expected, expected, 255], "a={a} c={c}");
+            }
+        }
+    }
+
+    /// Opaque white pixels (the fast path) mixed with other pixels, every coverage, runs of any
+    /// length, against the per-channel formula written out.
+    #[test]
+    fn composite_over_white_matches_formula() {
+        for len in 1..12_usize {
+            for a in 0..=255_u16 {
+                let dst: Vec<u8> = (0..len * 4)
+                    .map(|i| if (i / 4) % 3 == 1 { (i * 37 % 256) as u8 } else { 255 })
+                    .collect();
+                let src = vec![a as u8; len];
+                let mut got = dst.clone();
+                composite_pixels(&mut got, &src);
+                let mut got_simd = dst.clone();
+                dispatch!(Level::new(), simd => composite_pixels_simd(simd, &mut got_simd, &src));
+                assert_eq!(got_simd, got);
+                for (i, &c) in dst.iter().enumerate() {
+                    let add = if i % 4 == 3 { a } else { 0 };
+                    let expected = (((u16::from(c) * (255 - a) + 255) >> 8) as u8).wrapping_add(add as u8);
+                    assert_eq!(got[i], expected, "len={len} a={a} i={i}");
+                }
             }
         }
     }

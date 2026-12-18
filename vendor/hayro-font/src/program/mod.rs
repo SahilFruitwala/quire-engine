@@ -2,7 +2,6 @@ use crate::FontData;
 use crate::GlyphId;
 use crate::{HintingCache, UNITS_PER_EM};
 use kurbo::{Affine, BezPath};
-use siphasher::sip128::{Hasher128, SipHasher13};
 use skrifa::font::Kind;
 use skrifa::raw::model::attribute::Style;
 use skrifa::raw::model::charmap::Encoding;
@@ -25,7 +24,14 @@ use pen::OutlinePath;
 pub(crate) struct FontProgram(Arc<Inner>);
 
 impl FontProgram {
-    pub(crate) fn new(data: FontData, index: u32) -> Option<Self> {
+    /// Parse a font program. `key` identifies the program within its document (quire patch): the
+    /// caches that hold glyphs and hinted scalers are keyed by it, and programs are told apart by
+    /// it alone. It used to be a SipHash of the program bytes, which took about half of the time of
+    /// rendering the first page of a document with a full TrueType font (hundreds of kilobytes);
+    /// now it is the hash of what the program was loaded from (a stream's object, a font query),
+    /// which every caller already has. Two copies of one font in different objects are then two
+    /// programs with their own glyph caches, which costs time but not correctness.
+    pub(crate) fn new(data: FontData, index: u32, key: u128) -> Option<Self> {
         let mut font = Font::new(data.clone(), index)?;
 
         // Some embedded OpenType fonts lack `maxp`, so skrifa finds no glyphs.
@@ -51,7 +57,7 @@ impl FontProgram {
         let scaler = ScalerFont::unhinted(font.clone(), Some(UNITS_PER_EM));
 
         Some(Self(Arc::new(Inner {
-            hash: content_hash(data.as_ref().as_ref(), index),
+            hash: key,
             data,
             font,
             scaler,
@@ -342,10 +348,4 @@ fn cff_glyph_name<'a>(cff: &CffFontRef<'a>, glyph: skrifa::GlyphId) -> Option<&'
 
     let sid = cff.charset()?.string_id(glyph)?;
     std::str::from_utf8(cff.string(sid)?).ok()
-}
-
-pub(crate) fn content_hash(data: &[u8], index: u32) -> u128 {
-    let mut state = SipHasher13::new();
-    (data, index).hash(&mut state);
-    state.finish128().as_u128()
 }

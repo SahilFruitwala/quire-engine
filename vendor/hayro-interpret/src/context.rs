@@ -334,6 +334,14 @@ impl<'a> Context<'a> {
         self.stack.text_mut()
     }
 
+    /// The text state and the glyphs of the current run, both mutably (quire patch), so that a
+    /// string's glyphs can be appended without looking up the text state in the stack for each.
+    pub(crate) fn text_state_and_glyphs(
+        &mut self,
+    ) -> (&mut TextState<'a>, &mut Vec<PositionedGlyph<'a>>) {
+        (self.stack.text_mut(), &mut self.glyph_scratch)
+    }
+
     pub(crate) fn compositing(&self) -> &CompositingState<'a> {
         self.stack.compositing()
     }

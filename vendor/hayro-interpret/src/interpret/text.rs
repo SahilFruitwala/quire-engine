@@ -1,6 +1,6 @@
 use crate::context::Context;
 use crate::device::Device;
-use crate::font::{Glyph, GlyphRun, PositionedGlyph, UNITS_PER_EM, get_glyph};
+use crate::font::{FontGlyph, Glyph, GlyphRun, PositionedGlyph, UNITS_PER_EM, get_glyph};
 use crate::interpret::state::TextStateFont;
 use crate::{DrawMode, FillRule};
 use hayro_cmap::WritingMode;
@@ -48,6 +48,42 @@ pub(crate) fn append_text_string<'a>(
     } else {
         None
     };
+
+    // Fonts whose glyphs are outlines need nothing from the context to make a glyph, so the text
+    // state is looked up once for the whole string rather than twice for every glyph (quire patch).
+    if let Some(temp_transform) = temp_transform
+        && !font.is_type3()
+    {
+        let horizontal = font.is_horizontal();
+        let (text_state, glyphs) = ctx.text_state_and_glyphs();
+        let mut cur_idx = 0;
+        while cur_idx < bytes.len() {
+            let code = font.read_code(bytes, cur_idx);
+            cur_idx += code.len as usize;
+
+            let origin_displacement = font.origin_displacement(code);
+            let glyph_id = font.map_code(code);
+            let mut transform =
+                text_state.text_matrix * temp_transform * Affine::scale(unit_scale);
+            if origin_displacement.x != 0.0 || origin_displacement.y != 0.0 {
+                transform *= Affine::translate(origin_displacement);
+            }
+            let stretch = font.glyph_stretch(glyph_id, code);
+            if stretch != 1.0 {
+                transform *= Affine::scale_non_uniform(stretch, 1.0);
+            }
+            let FontGlyph::Outline(glyph) = font.glyph(glyph_id, code) else {
+                unreachable!("only Type 3 fonts have glyphs that are not outlines");
+            };
+
+            glyphs.push(PositionedGlyph {
+                glyph: Glyph::Outline(glyph),
+                transform,
+            });
+            text_state.apply_code_advance_with(&font, horizontal, code);
+        }
+        return;
+    }
 
     let mut cur_idx = 0;
     while cur_idx < bytes.len() {

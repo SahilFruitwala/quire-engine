@@ -190,6 +190,11 @@ impl<'a> Font<'a> {
         }
     }
 
+    /// Whether the glyphs of the font are drawn by content streams (quire patch).
+    pub fn is_type3(&self) -> bool {
+        matches!(self.0, FontType::Type3(_))
+    }
+
     /// Whether the font is written horizontally.
     pub fn is_horizontal(&self) -> bool {
         match &self.0 {
@@ -337,6 +342,12 @@ impl OutlineGlyph {
         self.program.hinted_outline(self.id, ppem, cache)
     }
 
+    /// The same as `self.identifier().glyph_key()`, without cloning the font program (quire
+    /// patch): that key is looked up for every glyph that is drawn.
+    pub fn glyph_key(&self) -> u128 {
+        glyph_key_of(&self.program, (!self.hidden).then_some(self.id))
+    }
+
     /// Return the identifier of the glyph.
     pub fn identifier(&self) -> GlyphIdentifier {
         GlyphIdentifier {
@@ -391,21 +402,24 @@ pub struct GlyphIdentifier {
 impl GlyphIdentifier {
     /// Return a key that uniquely identifies the outline of the glyph.
     pub fn glyph_key(&self) -> u128 {
-        // The content hash of the font program is already a 128-bit hash, and this is called for
-        // every glyph that is drawn, so instead of hashing again the glyph is mixed into it:
-        // multiplying by an odd constant is injective, so two glyphs of one font never share a
-        // key, and glyphs of different fonts only do if their content hashes differ by exactly
-        // the difference of the glyph terms.
-        const MIX: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
-        // A hidden glyph (`None`) lies outside of the range of the `u32` glyph IDs.
-        let glyph = self.glyph.map_or(1 << 32, |glyph| u128::from(glyph.to_u32()));
-        self.program.content_hash() ^ glyph.wrapping_add(1).wrapping_mul(MIX)
+        glyph_key_of(&self.program, self.glyph)
     }
 
     /// Return a key that identifies the font program of the glyph.
     pub fn font_key(&self) -> u128 {
         self.program.content_hash()
     }
+}
+
+fn glyph_key_of(program: &FontProgram, glyph: Option<GlyphId>) -> u128 {
+    // The key of the font program is already a 128-bit hash, and this is called for every glyph
+    // that is drawn, so instead of hashing again the glyph is mixed into it: multiplying by an
+    // odd constant is injective, so two glyphs of one font never share a key, and glyphs of
+    // different fonts only do if their keys differ by exactly the difference of the glyph terms.
+    const MIX: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
+    // A hidden glyph (`None`) lies outside of the range of the `u32` glyph IDs.
+    let glyph = glyph.map_or(1 << 32, |glyph| u128::from(glyph.to_u32()));
+    program.content_hash() ^ glyph.wrapping_add(1).wrapping_mul(MIX)
 }
 
 /// A query for a font.
@@ -585,7 +599,7 @@ impl ProgramLoader<'_> {
         let key = hash128(&("font program", stream.cache_key()));
 
         self.get_or_insert_with(key, || {
-            FontProgram::new(Arc::new(stream.decoded_data().ok()?.into_owned()), 0)
+            FontProgram::new(Arc::new(stream.decoded_data().ok()?.into_owned()), 0, key)
         })
     }
 
@@ -594,7 +608,7 @@ impl ProgramLoader<'_> {
 
         self.get_or_insert_with(key, || {
             let (data, index) = (self.font_resolver)(query)?;
-            FontProgram::new(data, index)
+            FontProgram::new(data, index, key)
         })
     }
 

@@ -173,6 +173,41 @@ impl<'a> TextState<'a> {
         self.text_matrix *= Affine::new([1.0, 0.0, 0.0, 1.0, tx as f64, ty as f64]);
     }
 
+    /// [`Self::apply_code_advance`] for `font`, which must be this state's font, with the
+    /// writing direction already known (quire patch).
+    #[inline]
+    pub(crate) fn apply_code_advance_with(
+        &mut self,
+        font: &Font<'_>,
+        horizontal: bool,
+        char_code: CharCode,
+    ) {
+        let glyph_advance = font.code_advance(char_code);
+
+        let word_space = if char_code == (CharCode { value: 32, len: 1 }) {
+            self.word_space
+        } else {
+            0.0
+        };
+
+        let base_advance =
+            |advance: f32| advance / UNITS_PER_EM * self.font_size + self.char_space + word_space;
+
+        let tx = if horizontal {
+            base_advance(glyph_advance.x as f32) * self.horizontal_scaling()
+        } else {
+            0.0
+        };
+
+        let ty = if !horizontal {
+            base_advance(glyph_advance.y as f32)
+        } else {
+            0.0
+        };
+
+        self.text_matrix *= Affine::new([1.0, 0.0, 0.0, 1.0, tx as f64, ty as f64]);
+    }
+
     pub(crate) fn apply_code_advance(&mut self, char_code: CharCode) {
         let glyph_advance = self
             .font

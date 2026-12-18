@@ -16,6 +16,10 @@ use hayro_syntax::object::Stream;
 use hayro_syntax::object::dict::keys::*;
 use rustc_hash::FxHashMap;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// A `code_to_glyph` entry not yet mapped.
+const UNMAPPED: u32 = u32::MAX;
 
 #[derive(Debug)]
 pub(crate) struct TrueTypeFont {
@@ -179,7 +183,15 @@ struct EmbeddedKind {
     font_flags: Option<FontFlags>,
     encoding: Encoding,
     differences: FxHashMap<u8, String>,
-    code_to_glyph: Box<[GlyphId; 256]>,
+    /// `map_code` results by code, filled on first use (`UNMAPPED` until then). Mapping a code can
+    /// build the program's glyph-name index, which is wasted work for the codes a page never
+    /// draws. The result depends only on the font dictionary and program, both fixed at creation,
+    /// so racing threads store the same value; atomics keep the font `Sync`.
+    code_to_glyph: [AtomicU32; 256],
+    /// `glyph_width` results by code for codes the font dictionary gives no width for, as `f32`
+    /// bits, filled on first use (`UNMAPPED` until then; no advance has that bit pattern, a NaN).
+    /// Reading an advance from the font program is slow and is needed for every glyph drawn.
+    advance_cache: [AtomicU32; 256],
     postscript_name: Option<String>,
     is_zapf_dingbats: bool,
 }
@@ -205,24 +217,18 @@ impl EmbeddedKind {
             Some((StandardFont::ZapfDingBats, _))
         );
 
-        let mut kind = Self {
+        Some(Self {
             base_font,
             differences,
             widths,
             missing_width,
             font_flags,
             encoding,
-            code_to_glyph: Box::new([GlyphId::NOTDEF; 256]),
+            code_to_glyph: std::array::from_fn(|_| AtomicU32::new(UNMAPPED)),
+            advance_cache: std::array::from_fn(|_| AtomicU32::new(UNMAPPED)),
             postscript_name,
             is_zapf_dingbats,
-        };
-        let base_font = kind.base_font.clone();
-        let subtables = base_font.cmap_subtables();
-        kind.code_to_glyph = Box::new(std::array::from_fn(|code| {
-            kind.lookup_glyph(code as u8, &subtables)
-        }));
-
-        Some(kind)
+        })
     }
 
     fn is_non_symbolic(&self) -> bool {
@@ -242,7 +248,15 @@ impl EmbeddedKind {
     }
 
     fn map_code(&self, code: u8) -> GlyphId {
-        self.code_to_glyph[code as usize]
+        let slot = &self.code_to_glyph[usize::from(code)];
+        let cached = slot.load(Ordering::Relaxed);
+        if cached != UNMAPPED {
+            return GlyphId::new(cached);
+        }
+        let subtables = self.base_font.cmap_subtables();
+        let glyph = self.lookup_glyph(code, &subtables);
+        slot.store(glyph.to_u32(), Ordering::Relaxed);
+        glyph
     }
 
     fn char_code_to_unicode(&self, code: u8) -> Option<BfString> {
@@ -337,10 +351,19 @@ impl EmbeddedKind {
         match self.widths.get(code as usize).copied() {
             Some(Width::Value(w)) => w,
             Some(Width::Missing) => self.missing_width,
-            _ => self
-                .base_font
-                .advance_width(self.map_code(code))
-                .unwrap_or(0.0),
+            _ => {
+                let slot = &self.advance_cache[usize::from(code)];
+                let cached = slot.load(Ordering::Relaxed);
+                if cached != UNMAPPED {
+                    return f32::from_bits(cached);
+                }
+                let width = self
+                    .base_font
+                    .advance_width(self.map_code(code))
+                    .unwrap_or(0.0);
+                slot.store(width.to_bits(), Ordering::Relaxed);
+                width
+            }
         }
     }
 }
