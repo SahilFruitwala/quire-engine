@@ -53,3 +53,4 @@ hayro-interpret = { path = "vendor/hayro-interpret", version = "=0.10.0" }
 hayro-syntax = { path = "vendor/hayro-syntax", version = "=0.10.0" }
 vello_common = { path = "vendor/vello_common", version = "=0.4.0" }
 vello_cpu = { path = "vendor/vello_cpu", version = "=0.4.0" }
+zune-jpeg = { path = "vendor/zune-jpeg", version = "=0.5.15" }

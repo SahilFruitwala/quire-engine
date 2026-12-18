@@ -27,6 +27,7 @@ diff -ru ~/.cargo/registry/src/index.crates.io-*/hayro-0.10.0 vendor/hayro
 | hayro-syntax | 0.10.0 | `3edadef18b22fa36c9e836306beac99282fa1ff7` (LaurenzV/hayro) |
 | vello_common | 0.4.0 | `b7e8f523b45c07a5edb806bb7241ef5afe34a882` (linebender/vello) |
 | vello_cpu | 0.4.0 | `b7e8f523b45c07a5edb806bb7241ef5afe34a882` (linebender/vello) |
+| zune-jpeg | 0.5.15 | `31d81fed7551c8ccea456d9d8e2b1fd8bebb6995` (etemesi254/zune-image, `crates/zune-jpeg`) |
 
 These versions are pinned exactly (`=x.y.z`) in the root `Cargo.toml`: on the `hayro` dependency
 and on every `[patch.crates-io]` entry (and the same entries in `fuzz/Cargo.toml`). If a vendored
@@ -381,3 +382,49 @@ byte loads per two columns (`Mask::rows16`, `column4`), skips 8-pixel groups who
 composite with a mask (`compose::src_over_masked`, the same operations as `ComposeExt::compose`).
 `Fine::mask` (layers) returns early when the mask over the span is all 255 or all 0
 (`Mask::uniform4`). `tests/soft_mask_timing.rs` is an ignored timing probe.
+
+## Why: JPEG images in WASM (zune-jpeg, performance-spec)
+
+A profile of book covers (full page JPEGs) in WASM showed about 70% of the time in zune-jpeg, which
+has SIMD kernels for x86 (AVX2) and aarch64 (NEON) only and runs its scalar code on `wasm32`:
+integer IDCT 6-33%, YCbCr to RGB 14-17%, and a few percent for the 4x4 IDCT and the up-samplers.
+Output must stay byte-identical to the scalar path.
+
+## zune-jpeg 0.5.15 (`vendor/zune-jpeg`)
+
+Additive only: new files and the dispatch that selects them, nothing existing changes behavior.
+Everything is gated by `#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]` (wasm has
+no runtime feature detection; the build passes `-C target-feature=+simd128`), so other targets
+compile exactly the code they did before.
+
+1. **`src/idct/wasm_simd.rs`**: integer IDCT (`idct_int`) and 4x4 IDCT (`idct4x4`) with the
+   `core::arch::wasm32` intrinsics, a translation of the scalar and NEON code. The same constants
+   and shifts, and 32 bit lanes that wrap exactly like the scalar `wrapping_*` operations; the
+   i32 to i16 narrowing saturates before the clamp to 0..=255, which equals clamping the i32. The
+   DC-only shortcut of the scalar code is taken too (its formula differs from the general one).
+   The input block is left untouched (the callers re-zero it).
+2. **`src/color_convert/wasm_simd.rs`**: 16 pixel YCbCr to RGB, BGR, RGBA and BGRA (i16 level
+   shift, exact 16x16 to 32 bit products, same constants and rounding, saturating narrows).
+3. **`src/upsampler/wasm_simd.rs`**: horizontal, vertical and h+v up-samplers (a port of the NEON
+   ones).
+4. **`src/unsafe_utils_wasm.rs`**: the only `unsafe` in the wasm kernels, four 16 byte
+   `v128_load`/`v128_store` wrappers that take fixed-size array references (the intrinsics for
+   arithmetic and shuffles are safe).
+5. Dispatch in `idct.rs`, `color_convert.rs`, `upsampler.rs`, and `mod unsafe_utils_wasm` in
+   `lib.rs`.
+
+Each kernel file has unit tests that compare it with the scalar code: all 2^24 (Y, Cb, Cr) values
+and random values over the whole i16 range for color conversion; random, quantizer-scaled, full
+i32 range and extreme coefficient blocks for the IDCTs; all lengths 3..260 for the up-samplers.
+The kernels only exist on wasm32, so the tests run under WASI with Node:
+
+```sh
+RUSTFLAGS="-C target-feature=+simd128" \
+CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/vendor/zune-jpeg/wasi-test-runner.mjs" \
+  cargo test --release --target wasm32-wasip1 --manifest-path vendor/zune-jpeg/Cargo.toml
+```
+
+(needs `rustup target add wasm32-wasip1`). `wasi-test-runner.mjs` is not part of upstream.
+
+Upstream PR text: "Add wasm32 simd128 kernels for the IDCT, YCbCr conversion and up-sampling,
+bit-identical to the scalar code."
