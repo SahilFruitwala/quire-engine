@@ -40,6 +40,12 @@ pub struct HuffmanTable {
     /// do an equivalent of receive_extend
     pub(crate) ac_lookup: Option<[i16; 1 << HUFF_LOOKAHEAD]>,
 
+    /// `ac_lookup` plus an entry for the end of block code (symbol `0x00`) when it is at most
+    /// `HUFF_LOOKAHEAD` bits long: the value is 0 and the low four bits are the code length,
+    /// (the entries for a value are never 0, so this is told apart from them by the value).
+    /// Only the baseline decoder uses this, the progressive one handles EOB runs on its own.
+    pub(crate) ac_lookup_eob: Option<[i16; 1 << HUFF_LOOKAHEAD]>,
+
     /// Directly represent contents of a JPEG DHT marker
     ///
     /// \# number of symbols with codes of length `k` bits
@@ -58,7 +64,8 @@ impl HuffmanTable {
             offset: [0; 18],
             lookup: [too_long_code; 1 << HUFF_LOOKAHEAD],
             values,
-            ac_lookup: None
+            ac_lookup: None,
+            ac_lookup_eob: None
         };
 
         p.make_derived_table(is_dc, is_progressive, codes)?;
@@ -233,7 +240,17 @@ impl HuffmanTable {
                     }
                 }
             }
+            let mut fast_ac_eob = fast_ac;
+            for i in 0..(1 << HUFF_LOOKAHEAD) {
+                let fast_v = fast[i];
+
+                if fast_v < 255 && self.values[fast_v as usize] == 0 {
+                    // fast_ac is 0 for this code (it has no magnitude bits)
+                    fast_ac_eob[i] = i16::from(huff_size[fast_v as usize]);
+                }
+            }
             self.ac_lookup = Some(fast_ac);
+            self.ac_lookup_eob = Some(fast_ac_eob);
         }
 
         // Validate symbols as being reasonable

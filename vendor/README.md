@@ -392,8 +392,9 @@ Output must stay byte-identical to the scalar path.
 
 ## zune-jpeg 0.5.15 (`vendor/zune-jpeg`)
 
-Additive only: new files and the dispatch that selects them, nothing existing changes behavior.
-Everything is gated by `#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]` (wasm has
+The wasm kernels (1 to 5) are additive: new files and the dispatch that selects them. Items 6 to 9
+change existing code, with the same output (checked by `src/bitstream_tests.rs`, see below). The
+wasm kernels are gated by `#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]` (wasm has
 no runtime feature detection; the build passes `-C target-feature=+simd128`), so other targets
 compile exactly the code they did before.
 
@@ -412,9 +413,37 @@ compile exactly the code they did before.
    arithmetic and shuffles are safe).
 5. Dispatch in `idct.rs`, `color_convert.rs`, `upsampler.rs`, and `mod unsafe_utils_wasm` in
    `lib.rs`.
+6. **YCbCr to RGB** (`color_convert/wasm_simd.rs`): fewer operations than the scalar formula, same
+   result for the 0..=255 samples the IDCT and up-samplers produce. `y * 16384` is a multiple of
+   `1 << 14`, so `(y * 16384 + t) >> 14 == y + (t >> 14)`; r and b use
+   `i16x8.q15mulr_sat_s(2 * x, coefficient)` (`(2xC + 16384) >> 15` is `(xC + 8192) >> 14`, which
+   differs from the scalar `(xC + 8191) >> 14` only when `xC` is 8192 mod 16384, which cannot
+   happen for `x` in -128..=127); g is `i32x4.dot_i16x8` on interleaved (cr, cb). All 2^24 (Y, Cb,
+   Cr) are compared with the scalar code.
+7. **Row based conversion** (`ycbcr_row_wasm`, used from `worker.rs`): converts a whole row instead
+   of calling through the function pointer for every 16 pixels, so the constants stay in registers.
+8. **Huffman decoding** (`bitstream.rs`, baseline `decode_mcu_block` only): the bit buffer and bit
+   count live in locals for the whole block instead of being loaded and stored through `&mut self`
+   for every symbol (the compiler could not keep them in registers); the DC symbol and the AC
+   symbols with a code of at most `HUFF_LOOKAHEAD` bits are decoded without leaving the locals,
+   and only longer codes and refills synchronise with `self`. Same bit operations (including
+   `get_bits`' rotate and the `bits_left` wrapping), so truncated and corrupt streams behave as
+   before.
+9. **End of block in the fast table** (`huffman.rs`): `ac_lookup_eob` is `ac_lookup` plus entries
+   for the end of block code (value 0, low bits the code length). A separate table because the
+   progressive decoder reads `ac_lookup` and must keep seeing 0 for that code.
+
+`src/bitstream_tests.rs` builds baseline JPEGs from random coefficients with a small entropy
+encoder (own Huffman tables with codes of 1 to 16 bits, restart markers, 0xFF stuffing, gray, 4:4:4,
+4:2:0, 4:2:2, 4:4:0 and 4:1:1, partial edge blocks, extreme coefficients, ZRL runs) and truncates
+each at four places; with five small `cjpeg` files (progressive, optimised tables, restart markers,
+gray; synthetic images) embedded in `src/bitstream_fixtures.in`. The pixel hashes (or the failure)
+are compared with the hashes the decoder gave before items 6 to 9 (from the same crate without the
+patches), on the host and under WASI. `cargo test --lib print_hashes -- --ignored --nocapture`
+prints them.
 
 Each kernel file has unit tests that compare it with the scalar code: all 2^24 (Y, Cb, Cr) values
-and random values over the whole i16 range for color conversion; random, quantizer-scaled, full
+and random 0..=255 values for color conversion (the range the decoder produces); random, quantizer-scaled, full
 i32 range and extreme coefficient blocks for the IDCTs; all lengths 3..260 for the up-samplers.
 The kernels only exist on wasm32, so the tests run under WASI with Node:
 

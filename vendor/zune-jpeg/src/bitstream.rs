@@ -383,7 +383,7 @@ impl BitStream {
         T: ZByteReaderTrait
     {
         // Get fast AC table as a reference before we enter the hot path
-        let ac_lookup = ac_table.ac_lookup.as_ref().unwrap();
+        let ac_lookup = ac_table.ac_lookup_eob.as_ref().unwrap();
 
         let (mut symbol, mut r, mut fast_ac);
         // Decode AC coefficients
@@ -393,48 +393,145 @@ impl BitStream {
                 "No more bytes left in stream before marker".to_string()
             ));
         }
+        // Keep the hot bit buffer state in locals: through `&mut self` the compiler reloads and
+        // stores it for every symbol. It is written back before anything else uses `self`.
+        let mut aligned = self.aligned_buffer;
+        let mut left = self.bits_left;
+
         // decode DC, dc prediction will contain the value
-        self.decode_dc(reader, dc_table, dc_prediction)?;
+        if left < 32 {
+            self.refill(reader)?;
+            aligned = self.aligned_buffer;
+            left = self.bits_left;
+        }
+        let dc_entry = dc_table.lookup[(aligned >> (64 - u32::from(HUFF_LOOKAHEAD))) as usize];
+        let dc_code_length = dc_entry >> HUFF_LOOKAHEAD;
+        if dc_code_length <= i32::from(HUFF_LOOKAHEAD) {
+            // The code is resolved by the look-ahead table, same as `decode_dc`.
+            let mut dc_symbol = dc_entry & ((1 << HUFF_LOOKAHEAD) - 1);
+            if dc_code_length > i32::from(left) {
+                return Err(DecodeErrors::Format(format!(
+                    "Code length {dc_code_length}  more than bits left {left}"
+                )));
+            }
+            left = left.saturating_sub(dc_code_length as u8);
+            aligned <<= dc_code_length;
+            if dc_symbol != 0 {
+                // same as `get_bits`
+                aligned = aligned.rotate_left(dc_symbol as u32);
+                let bits = (aligned & ((1_u64 << dc_symbol) - 1)) as i32;
+                left = left.wrapping_sub(dc_symbol as u8);
+                dc_symbol = huff_extend(bits, dc_symbol);
+            }
+            *dc_prediction = dc_prediction.wrapping_add(dc_symbol);
+        } else {
+            self.aligned_buffer = aligned;
+            self.bits_left = left;
+            self.decode_dc(reader, dc_table, dc_prediction)?;
+            aligned = self.aligned_buffer;
+            left = self.bits_left;
+        }
 
         // set dc to be the dc prediction.
         block[0] = *dc_prediction * qt_table[0];
 
         while pos < 64 {
-            self.refill(reader)?;
-            symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
+            if left < 32 {
+                self.aligned_buffer = aligned;
+                self.bits_left = left;
+                self.refill(reader)?;
+                aligned = self.aligned_buffer;
+                left = self.bits_left;
+            }
+            symbol = (aligned >> (64 - u32::from(HUFF_LOOKAHEAD))) as i32;
             fast_ac = ac_lookup[symbol as usize];
-            symbol = ac_table.lookup[symbol as usize];
 
             if fast_ac != 0 {
+                let code_length = (fast_ac & 15) as u8;
+                if fast_ac >> 8 == 0 {
+                    // End of block, a code of at most HUFF_LOOKAHEAD bits.
+                    if code_length > left {
+                        return Err(DecodeErrors::Format(format!(
+                            "Code length {code_length}  more than bits left {left}"
+                        )));
+                    }
+                    self.aligned_buffer = aligned << code_length;
+                    self.bits_left = left - code_length;
+                    return Ok(pos as u16);
+                }
                 //  FAST AC path
                 pos += ((fast_ac >> 4) & 15) as usize; // run
                 let t_pos = UN_ZIGZAG[min(pos, 63)] & 63;
 
                 block[t_pos] = i32::from(fast_ac >> 8) * (qt_table[t_pos]); // Value
-                self.drop_bits((fast_ac & 15) as u8);
+                left = left.saturating_sub(code_length);
+                aligned <<= code_length;
                 pos += 1;
             } else {
-                decode_huff!(self, symbol, ac_table);
+                symbol = ac_table.lookup[symbol as usize];
+                let code_length = symbol >> HUFF_LOOKAHEAD;
+                if code_length <= i32::from(HUFF_LOOKAHEAD) {
+                    // The code is resolved by the look-ahead table, the value is not
+                    // (it does not fit `ac_lookup`).
+                    symbol &= (1 << HUFF_LOOKAHEAD) - 1;
+                    if code_length > i32::from(left) {
+                        return Err(DecodeErrors::Format(format!(
+                            "Code length {code_length}  more than bits left {left}"
+                        )));
+                    }
+                    left = left.saturating_sub(code_length as u8);
+                    aligned <<= code_length;
+                    r = symbol >> 4;
+                    symbol &= 15;
+                    if symbol != 0 {
+                        pos += r as usize;
+                        // same as `get_bits`
+                        aligned = aligned.rotate_left(symbol as u32);
+                        r = (aligned & ((1_u64 << symbol) - 1)) as i32;
+                        left = left.wrapping_sub(symbol as u8);
+                        symbol = huff_extend(r, symbol);
+                        let t_pos = UN_ZIGZAG[pos & 63] & 63;
 
-                r = symbol >> 4;
-                symbol &= 15;
+                        block[t_pos] = symbol * qt_table[t_pos];
 
-                if symbol != 0 {
-                    pos += r as usize;
-                    r = self.get_bits(symbol as u8);
-                    symbol = huff_extend(r, symbol);
-                    let t_pos = UN_ZIGZAG[pos & 63] & 63;
-
-                    block[t_pos] = symbol * qt_table[t_pos];
-
-                    pos += 1;
-                } else if r != 15 {
-                    return Ok(pos as u16);
+                        pos += 1;
+                    } else if r != 15 {
+                        self.aligned_buffer = aligned;
+                        self.bits_left = left;
+                        return Ok(pos as u16);
+                    } else {
+                        pos += 16;
+                    }
                 } else {
-                    pos += 16;
+                    // A code longer than the look-ahead.
+                    self.aligned_buffer = aligned;
+                    self.bits_left = left;
+                    decode_huff!(self, symbol, ac_table);
+
+                    r = symbol >> 4;
+                    symbol &= 15;
+
+                    if symbol != 0 {
+                        pos += r as usize;
+                        r = self.get_bits(symbol as u8);
+                        symbol = huff_extend(r, symbol);
+                        let t_pos = UN_ZIGZAG[pos & 63] & 63;
+
+                        block[t_pos] = symbol * qt_table[t_pos];
+
+                        pos += 1;
+                    } else if r != 15 {
+                        return Ok(pos as u16);
+                    } else {
+                        pos += 16;
+                    }
+                    aligned = self.aligned_buffer;
+                    left = self.bits_left;
                 }
             }
         }
+        self.aligned_buffer = aligned;
+        self.bits_left = left;
 
         return Ok(64);
     }

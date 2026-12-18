@@ -59,7 +59,7 @@ use crate::decoder::ColorConvert16Ptr;
 mod avx;
 mod neon64;
 mod scalar;
-mod wasm_simd;
+pub(crate) mod wasm_simd;
 
 #[allow(unused_variables)]
 pub fn choose_ycbcr_to_rgb_convert_func(

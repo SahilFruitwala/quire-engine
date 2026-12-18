@@ -330,6 +330,32 @@ fn color_convert_ycbcr(
             continue;
         }
 
+        // wasm32 simd128: convert the whole row in one go instead of calling through the function
+        // pointer for every 16 pixels (same kernels, same output).
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use crate::color_convert::wasm_simd::ycbcr_row_wasm;
+            match output_colorspace {
+                ColorSpace::RGB => {
+                    ycbcr_row_wasm::<3, false>(y_width, cb_width, cr_width, out, width);
+                    continue;
+                }
+                ColorSpace::BGR => {
+                    ycbcr_row_wasm::<3, true>(y_width, cb_width, cr_width, out, width);
+                    continue;
+                }
+                ColorSpace::RGBA => {
+                    ycbcr_row_wasm::<4, false>(y_width, cb_width, cr_width, out, width);
+                    continue;
+                }
+                ColorSpace::BGRA => {
+                    ycbcr_row_wasm::<4, true>(y_width, cb_width, cr_width, out, width);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
         // Chunk in outputs of 16 to pass to color_convert as an array of 16 i16's.
         for (((y, cb), cr), out_c) in y_width
             .chunks_exact(16)
