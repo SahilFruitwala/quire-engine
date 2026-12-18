@@ -862,23 +862,16 @@ fn populate_from_xref_stream<'a>(
 }
 
 fn xref_stream_num(data: &[u8]) -> Option<u32> {
-    Some(match data.len() {
-        0 => return None,
-        1 => u8::from_be(data[0]) as u32,
-        2 => u16::from_be_bytes(data[0..2].try_into().ok()?) as u32,
-        3 => u32::from_be_bytes([0, data[0], data[1], data[2]]),
-        4 => u32::from_be_bytes(data[0..4].try_into().ok()?),
-        8 => {
-            if let Ok(num) = u32::try_from(u64::from_be_bytes(data[0..8].try_into().ok()?)) {
-                return Some(num);
-            } else {
-                return None;
-            }
-        }
-        _n => {
-            return None;
-        }
-    })
+    if data.is_empty() || data.len() > 8 {
+        return None;
+    }
+
+    let mut value = 0u64;
+    for &b in data {
+        value = (value << 8) | u64::from(b);
+    }
+
+    u32::try_from(value).ok()
 }
 
 fn xref_stream_subsection<'a>(
@@ -894,8 +887,9 @@ fn xref_stream_subsection<'a>(
         let f_type = if f1_len == 0 {
             1
         } else {
-            // TODO: Support a first-field width other than 1.
-            xref_reader.read_bytes(1)?[0]
+            // The type field may be wider than one byte; its value must still fit a byte.
+            let data = xref_reader.read_bytes(f1_len as usize)?;
+            u8::try_from(xref_stream_num(data)?).ok()?
         };
 
         let obj_number = start.checked_add(i)?;
@@ -1088,6 +1082,63 @@ fn parse_metadata(info_dict: &Dict<'_>) -> Metadata {
 mod tests {
     use super::*;
     use alloc::format;
+
+    /// Builds a PDF whose xref stream uses the given `/W` field widths (type, offset, gen).
+    fn pdf_with_xref_stream(w: [usize; 3]) -> Vec<u8> {
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let mut offsets = vec![];
+        for body in [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] >>",
+        ] {
+            offsets.push(out.len());
+            let n = offsets.len();
+            out.extend(format!("{n} 0 obj\n{body}\nendobj\n").into_bytes());
+        }
+        let xref_offset = out.len();
+        offsets.push(xref_offset);
+
+        let be = |v: usize, len: usize| -> Vec<u8> {
+            (0..len).rev().map(|i| (v >> (8 * i)) as u8).collect()
+        };
+        let mut table = vec![];
+        table.extend(be(0, w[0]));
+        table.extend(be(0, w[1]));
+        table.extend(be(0, w[2]));
+        for off in offsets {
+            table.extend(be(1, w[0]));
+            table.extend(be(off, w[1]));
+            table.extend(be(0, w[2]));
+        }
+        out.extend(
+            format!(
+                "4 0 obj\n<< /Type /XRef /Size 5 /W [{} {} {}] /Root 1 0 R /Length {} >>\nstream\n",
+                w[0],
+                w[1],
+                w[2],
+                table.len()
+            )
+            .into_bytes(),
+        );
+        out.extend(table);
+        out.extend(format!("\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF\n").into_bytes());
+        out
+    }
+
+    #[test]
+    fn xref_stream_field_widths_are_not_repaired() {
+        for w in [[1, 2, 1], [1, 4, 2], [4, 4, 4], [2, 3, 1], [1, 5, 1], [0, 3, 0]] {
+            let data: PdfData = pdf_with_xref_stream(w).into();
+            let xref = root_xref(data, b"").unwrap_or_else(|_| panic!("xref stream {w:?} rejected"));
+            let locked = match &xref.0 {
+                Inner::Some(r) => r.map.read().unwrap().repaired,
+                Inner::Dummy => panic!(),
+            };
+            assert!(!locked);
+            assert!(xref.get::<Dict<'_>>(ObjectIdentifier::new(3, 0)).is_some(), "{w:?}");
+        }
+    }
 
     fn object_stream(count: usize, header: &str, body: &str) -> ObjectStream {
         let first = header.len();

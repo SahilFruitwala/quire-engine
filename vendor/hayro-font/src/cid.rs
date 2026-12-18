@@ -17,7 +17,6 @@ use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::{Array, Object};
 use kurbo::Vec2;
 use rustc_hash::FxHashMap;
-use std::collections::BTreeMap;
 use std::ops::Deref;
 
 #[derive(Debug)]
@@ -417,42 +416,57 @@ fn load_program(descriptor: &Dict<'_>, loader: &FontLoader<'_>) -> Option<FontPr
     loader.programs.load(&stream)
 }
 
-#[derive(Debug, Default)]
+/// Sorted, non-overlapping `(first, last, value)` ranges. Later entries
+/// override earlier ones where they overlap.
+#[derive(Debug)]
 struct Widths<T> {
-    ranges: BTreeMap<u32, (u32, T)>,
+    ranges: Vec<(u32, u32, T)>,
+}
+
+impl<T> Default for Widths<T> {
+    fn default() -> Self {
+        Self { ranges: Vec::new() }
+    }
 }
 
 impl<T: Copy> Widths<T> {
     fn new(entries: Vec<(u32, u32, T)>) -> Self {
-        let mut ranges = BTreeMap::new();
+        let mut ranges: Vec<(u32, u32, T)> = Vec::with_capacity(entries.len());
 
         for (first, last, value) in entries {
-            if let Some((&start, &(end, old))) = ranges.range(..first).next_back()
-                && end >= first
-            {
-                ranges.insert(start, (first - 1, old));
-
-                if end > last {
-                    ranges.insert(last + 1, (end, old));
-                }
+            // Fast path: entries arrive in ascending order (the common case).
+            if ranges.last().is_none_or(|&(_, l, _)| l < first) {
+                ranges.push((first, last, value));
+                continue;
             }
 
-            while let Some((&start, &(end, old))) = ranges.range(first..=last).next() {
-                ranges.remove(&start);
+            // First range that ends at or after `first`, and the first range
+            // that starts after `last`; everything in between overlaps.
+            let lo = ranges.partition_point(|r| r.1 < first);
+            let hi = ranges.partition_point(|r| r.0 <= last);
+            let mut repl: [Option<(u32, u32, T)>; 3] = [None; 3];
 
-                if end > last {
-                    ranges.insert(last + 1, (end, old));
+            if lo < hi {
+                let (s, _, v) = ranges[lo];
+                if s < first {
+                    repl[0] = Some((s, first - 1, v));
+                }
+                let (_, e, v) = ranges[hi - 1];
+                if e > last {
+                    repl[2] = Some((last + 1, e, v));
                 }
             }
+            repl[1] = Some((first, last, value));
 
-            ranges.insert(first, (last, value));
+            ranges.splice(lo..hi, repl.into_iter().flatten());
         }
 
         Self { ranges }
     }
 
     fn get(&self, cid: u32) -> Option<T> {
-        let (_, &(last, value)) = self.ranges.range(..=cid).next_back()?;
+        let idx = self.ranges.partition_point(|r| r.0 <= cid);
+        let &(_, last, value) = self.ranges.get(idx.checked_sub(1)?)?;
 
         (cid <= last).then_some(value)
     }
@@ -557,6 +571,39 @@ fn is_variation_selector(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::Widths;
+
+    /// `Widths` must behave like painting entries one after another, later
+    /// entries winning, for ascending, overlapping and out-of-order input.
+    #[test]
+    fn widths_match_painting_model() {
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = move |m: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) % m
+        };
+        for _ in 0..300 {
+            let n = rnd(12) as usize;
+            let mut entries = vec![];
+            let mut model = [None::<f32>; 64];
+            for i in 0..n {
+                let first = rnd(60);
+                let last = first + rnd(8);
+                let v = i as f32 + 1.0;
+                entries.push((first, last, v));
+                for c in first..=last.min(63) {
+                    model[c as usize] = Some(v);
+                }
+            }
+            let w = Widths::new(entries);
+            for c in 0..64u32 {
+                assert_eq!(w.get(c), model[c as usize]);
+            }
+            assert!(w.ranges.windows(2).all(|p| p[0].1 < p[1].0));
+        }
+        assert_eq!(Widths::<f32>::default().get(5), None);
+    }
+
     use crate::standard_font::StandardFont;
     use crate::{CMapResolverFn, FontCache, FontQuery, FontResolverFn};
     use hayro_syntax::object::{Dict, FromBytes};
