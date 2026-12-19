@@ -376,7 +376,7 @@ impl Document {
                     },
                 );
             });
-            if let Some(c) = clean.as_deref_mut() {
+            if let Some(c) = clean {
                 c.end_page();
             }
             *self.raster.borrow_mut() = Some(raster);

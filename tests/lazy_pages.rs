@@ -14,11 +14,11 @@ fn pdf(objects: &[(usize, &str)]) -> Vec<u8> {
     }
     let xr = out.len();
     out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", max + 1).into_bytes());
-    for id in 1..=max {
-        if offs[id] == 0 {
+    for &off in offs.iter().take(max + 1).skip(1) {
+        if off == 0 {
             out.extend(b"0000000000 65535 f \n");
         } else {
-            out.extend(format!("{:010} 00000 n \n", offs[id]).into_bytes());
+            out.extend(format!("{off:010} 00000 n \n").into_bytes());
         }
     }
     out.extend(

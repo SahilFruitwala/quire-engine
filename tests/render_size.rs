@@ -5,8 +5,10 @@ use quire_engine::{Document, SaveOptions};
 
 const DPIS: [f32; 5] = [72.0, 96.0, 150.0, 200.0, 300.0];
 
-/// (width pt, height pt, expected (w, h) at each of DPIS).
-const CASES: &[(f32, f32, [(u32, u32); 5])] = &[
+/// Page size in points and the expected pixel size at each of `DPIS`.
+type SizeCase = (f32, f32, [(u32, u32); 5]);
+
+const CASES: &[SizeCase] = &[
     // US Letter
     (
         612.0,

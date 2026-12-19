@@ -242,8 +242,10 @@ fn direct_glyphs_match_plain_render() {
                 if rendered.rgba != reference {
                     let differing = rendered
                         .rgba
-                        .chunks_exact(4)
-                        .zip(reference.chunks_exact(4))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(reference.as_chunks::<4>().0.iter())
                         .filter(|(a, b)| a != b)
                         .count();
                     failures.push(format!(
