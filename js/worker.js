@@ -150,6 +150,10 @@ self.addEventListener("message", async (event) => {
         replyBytes(id, requireDoc(docId).stampImage(payload.page, payload.stamp, payload.options));
         break;
       }
+      case "draw": {
+        replyBytes(id, requireDoc(docId).draw(payload.items, payload.options));
+        break;
+      }
       case "redact": {
         replyBytes(id, requireDoc(docId).redact(payload.redactions, payload.options));
         break;

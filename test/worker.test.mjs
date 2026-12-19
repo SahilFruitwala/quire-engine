@@ -244,4 +244,35 @@ describe("EngineWorkerClient + worker.js RPC E2E", () => {
       client.terminate();
     }
   });
+  it("draws paths, text and images through Worker RPC", async () => {
+    const client = new EngineWorkerClient();
+    try {
+      const doc = await client.open(await client.createBlank(400, 300));
+      const png = Uint8Array.from(
+        Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+          "base64",
+        ),
+      );
+      const out = await doc.draw([
+        { page: 0, kind: "path", ops: [["rect", 20, 20, 60, 40]], fill: [1, 0, 0] },
+        { page: 0, kind: "text", text: "Worker draw", x: 20, y: 100, size: 20 },
+        { page: 0, kind: "image", bytes: png, x: 200, y: 20, w: 30, h: 30 },
+        { page: 0, kind: "image", bytes: png, x: 250, y: 20, w: 30, h: 30 },
+      ]);
+      const drawn = await client.open(out);
+      const { width, data } = await drawn.render(0, 72);
+      const at = (x, y) => Array.from(data.slice((y * width + x) * 4, (y * width + x) * 4 + 3));
+      assert.deepEqual(at(50, 40), [255, 0, 0]);
+      assert.deepEqual(at(215, 35), [255, 0, 0]);
+      assert.deepEqual(at(265, 35), [255, 0, 0]);
+      assert.ok((await drawn.search("Worker draw")).length > 0);
+      await assert.rejects(
+        () => doc.draw([]),
+        (err) => err instanceof QuireEngineError && err.code === "invalid-argument",
+      );
+    } finally {
+      client.terminate();
+    }
+  });
 });

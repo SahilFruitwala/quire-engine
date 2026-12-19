@@ -404,6 +404,16 @@ impl WasmDocument {
             .map_err(to_js_err)
     }
 
+    /// `items_json` is the item list built by `js/index.js`; image and font bytes travel in `blob`
+    /// as `[offset, length]` ranges (see `draw::parse_draw_items_json`).
+    #[wasm_bindgen(js_name = draw)]
+    pub fn draw(&self, items_json: &str, blob: &[u8], compress: bool) -> Result<Vec<u8>, JsValue> {
+        let items = crate::draw::parse_draw_items_json(items_json, blob).map_err(to_js_err)?;
+        self.inner
+            .draw(&items, SaveOptions { compress })
+            .map_err(to_js_err)
+    }
+
     #[wasm_bindgen(js_name = setOutline)]
     pub fn set_outline(
         &self,
