@@ -55,7 +55,9 @@ fn build_pdf(contents: &[String]) -> Vec<u8> {
 fn lines(size: f32, n: usize) -> String {
     let mut s = format!("BT /F1 {size} Tf {} TL 30 760 Td\n", size * 1.2);
     for l in 0..n {
-        s += &format!("(Line {l}: Sphinx of black quartz, judge my vow 0123456789 and more text to fill) '\n");
+        s += &format!(
+            "(Line {l}: Sphinx of black quartz, judge my vow 0123456789 and more text to fill) '\n"
+        );
     }
     s + "ET\n"
 }
@@ -102,9 +104,9 @@ fn timing() {
 fn memset_floor() {
     let mut buf = vec![0u8; 1275 * 1650 * 4];
     let mut best = f64::MAX;
-    for i in 0..50u8 {
+    for _ in 0..50u8 {
         let t = Instant::now();
-        buf.fill(255 - (i & 1) * 0);
+        buf.fill(255);
         std::hint::black_box(&buf);
         best = best.min(t.elapsed().as_secs_f64() * 1000.0);
     }

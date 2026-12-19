@@ -14,16 +14,19 @@ fn pdf(objects: &[(usize, &str)]) -> Vec<u8> {
     }
     let xr = out.len();
     out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", max + 1).into_bytes());
-    for id in 1..=max {
-        if offs[id] == 0 {
+    for &off in offs.iter().take(max + 1).skip(1) {
+        if off == 0 {
             out.extend(b"0000000000 65535 f \n");
         } else {
-            out.extend(format!("{:010} 00000 n \n", offs[id]).into_bytes());
+            out.extend(format!("{off:010} 00000 n \n").into_bytes());
         }
     }
     out.extend(
-        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xr}\n%%EOF\n", max + 1)
-            .into_bytes(),
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xr}\n%%EOF\n",
+            max + 1
+        )
+        .into_bytes(),
     );
     out
 }
@@ -39,10 +42,19 @@ const CAT: (usize, &str) = (1, "<< /Type /Catalog /Pages 2 0 R >>");
 fn inherited_attributes_come_from_the_nearest_ancestor() {
     let data = pdf(&[
         CAT,
-        (2, "<< /Type /Pages /Count 3 /Kids [3 0 R 6 0 R] /MediaBox [0 0 100 200] /Rotate 90 >>"),
-        (3, "<< /Type /Pages /Parent 2 0 R /Count 2 /Kids [4 0 R 5 0 R] /MediaBox [0 0 300 400] >>"),
+        (
+            2,
+            "<< /Type /Pages /Count 3 /Kids [3 0 R 6 0 R] /MediaBox [0 0 100 200] /Rotate 90 >>",
+        ),
+        (
+            3,
+            "<< /Type /Pages /Parent 2 0 R /Count 2 /Kids [4 0 R 5 0 R] /MediaBox [0 0 300 400] >>",
+        ),
         (4, "<< /Type /Page /Parent 3 0 R >>"),
-        (5, "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 50 60] /Rotate 0 >>"),
+        (
+            5,
+            "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 50 60] /Rotate 0 >>",
+        ),
         (6, "<< /Type /Page /Parent 2 0 R /CropBox [0 0 40 30] >>"),
     ]);
     let doc = Document::open(data, None).unwrap();
@@ -106,7 +118,10 @@ fn a_wrong_count_does_not_change_the_page_count() {
 fn cycles_and_repeated_kids_are_visited_once() {
     let data = pdf(&[
         CAT,
-        (2, "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R 2 0 R 3 0 R] >>"),
+        (
+            2,
+            "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R 2 0 R 3 0 R] >>",
+        ),
         (3, "<< /Type /Page /MediaBox [0 0 10 10] >>"),
         (4, "<< /Type /Pages /Kids [2 0 R 4 0 R 5 0 R] >>"),
         (5, "<< /Type /Page /MediaBox [0 0 20 20] >>"),
@@ -120,7 +135,10 @@ fn cycles_and_repeated_kids_are_visited_once() {
 fn nodes_without_kids_and_missing_objects_are_skipped() {
     let data = pdf(&[
         CAT,
-        (2, "<< /Type /Pages /Count 2 /Kids [3 0 R 9 0 R 4 0 R 5 0 R] >>"),
+        (
+            2,
+            "<< /Type /Pages /Count 2 /Kids [3 0 R 9 0 R 4 0 R 5 0 R] >>",
+        ),
         (3, "<< /Type /Pages >>"),
         (4, "<< /Type /Page /MediaBox [0 0 10 10] >>"),
         // No /Type: treated as a page.
@@ -153,7 +171,13 @@ fn opening_does_not_walk_the_whole_tree() {
     let mut objs: Vec<(usize, String)> = vec![(1, "<< /Type /Catalog /Pages 2 0 R >>".into())];
     let n = 3000;
     let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 3 + i)).collect();
-    objs.push((2, format!("<< /Type /Pages /Count {n} /Kids [{}] /MediaBox [0 0 5 5] >>", kids.join(" "))));
+    objs.push((
+        2,
+        format!(
+            "<< /Type /Pages /Count {n} /Kids [{}] /MediaBox [0 0 5 5] >>",
+            kids.join(" ")
+        ),
+    ));
     for i in 0..n {
         objs.push((3 + i, "<< /Type /Page >>".into()));
     }

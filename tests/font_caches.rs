@@ -465,7 +465,8 @@ fn font_programs_with_equal_glyph_ids_do_not_share_glyphs() {
         .into_bytes();
         write_pdf(&objs)
     };
-    let hash = |doc: &Document, page: usize, dpi: f32| fnv1a(&doc.render(page, dpi).expect("render").rgba);
+    let hash =
+        |doc: &Document, page: usize, dpi: f32| fnv1a(&doc.render(page, dpi).expect("render").rgba);
     let alone = |names: &[&str], dpi: f32| {
         let doc = Document::open(build(names), None).expect("test pdf parses");
         hash(&doc, 0, dpi)
@@ -473,9 +474,13 @@ fn font_programs_with_equal_glyph_ids_do_not_share_glyphs() {
 
     for dpi in DPIS {
         let (tall, short) = (alone(&["/FA"], dpi), alone(&["/FB"], dpi));
-        assert_ne!(tall, short, "the two programs draw different glyphs at {dpi} dpi");
+        assert_ne!(
+            tall, short,
+            "the two programs draw different glyphs at {dpi} dpi"
+        );
         // Both programs in one document, drawn in either order and again.
-        let doc = Document::open(build(&["/FB", "/FA", "/FB", "/FA"]), None).expect("test pdf parses");
+        let doc =
+            Document::open(build(&["/FB", "/FA", "/FB", "/FA"]), None).expect("test pdf parses");
         let got: Vec<u64> = (0..4).map(|page| hash(&doc, page, dpi)).collect();
         assert_eq!(got, [short, tall, short, tall], "at {dpi} dpi");
     }

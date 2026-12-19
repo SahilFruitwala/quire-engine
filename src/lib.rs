@@ -295,10 +295,12 @@ impl Document {
         let (target_w, target_h) = self.render_size(page_index, dpi)?;
         self.cell.with_dependent(|pdf, caches| {
             let pages = pdf.pages();
-            let page = pages.get(page_index).ok_or_else(|| EngineError::PageOutOfRange {
-                page: page_index,
-                count: pages.len(),
-            })?;
+            let page = pages
+                .get(page_index)
+                .ok_or_else(|| EngineError::PageOutOfRange {
+                    page: page_index,
+                    count: pages.len(),
+                })?;
             let scale = (dpi / 72.0) * page_user_unit(page);
 
             let interpreter_settings = InterpreterSettings::default();
@@ -374,7 +376,7 @@ impl Document {
                     },
                 );
             });
-            if let Some(c) = clean.as_deref_mut() {
+            if let Some(c) = clean {
                 c.end_page();
             }
             *self.raster.borrow_mut() = Some(raster);
@@ -694,10 +696,12 @@ impl Document {
     ) -> Result<Vec<text::PositionedTextItem>, EngineError> {
         self.cell.with_dependent(|pdf, caches| {
             let pages = pdf.pages();
-            let page = pages.get(page_index).ok_or_else(|| EngineError::PageOutOfRange {
-                page: page_index,
-                count: pages.len(),
-            })?;
+            let page = pages
+                .get(page_index)
+                .ok_or_else(|| EngineError::PageOutOfRange {
+                    page: page_index,
+                    count: pages.len(),
+                })?;
             Ok(caches
                 .text
                 .with_page(|cache| text::extract_page_text_with_boxes_cached(page, cache)))
@@ -709,10 +713,12 @@ impl Document {
         page_index: usize,
     ) -> Result<&hayro::hayro_syntax::page::Page<'_>, EngineError> {
         let pages = self.pdf().pages();
-        pages.get(page_index).ok_or_else(|| EngineError::PageOutOfRange {
-            page: page_index,
-            count: pages.len(),
-        })
+        pages
+            .get(page_index)
+            .ok_or_else(|| EngineError::PageOutOfRange {
+                page: page_index,
+                count: pages.len(),
+            })
     }
 }
 
