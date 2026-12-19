@@ -113,10 +113,16 @@ fn cases() -> Vec<(String, Vec<u8>)> {
     for (sn, sizes) in sizeset {
         for (cn, col) in [("black", "0 g"), ("color", "0.8 0.1 0.1 rg")] {
             if let Some(f) = &tt {
-                v.push((format!("truetype {sn} {cn}"), font_pdf(f, "FontFile2", "TrueType", col, sizes)));
+                v.push((
+                    format!("truetype {sn} {cn}"),
+                    font_pdf(f, "FontFile2", "TrueType", col, sizes),
+                ));
             }
             if let Some(f) = &cff {
-                v.push((format!("opentype-cff {sn} {cn}"), font_pdf(f, "FontFile3", "TrueType", col, sizes)));
+                v.push((
+                    format!("opentype-cff {sn} {cn}"),
+                    font_pdf(f, "FontFile3", "TrueType", col, sizes),
+                ));
             }
         }
     }

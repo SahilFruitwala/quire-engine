@@ -7,25 +7,70 @@ use quire_engine::{Document, RenderBuffer};
 /// (media box, rotate, content, resources)
 const PAGES: &[(&str, u32, &str, &str)] = &[
     // 0: a little text near the top, mostly blank
-    ("0 0 612 792", 0, "BT /F1 12 Tf 72 700 Td (Hello blank rows) Tj ET", "/Font << /F1 5 0 R >>"),
+    (
+        "0 0 612 792",
+        0,
+        "BT /F1 12 Tf 72 700 Td (Hello blank rows) Tj ET",
+        "/Font << /F1 5 0 R >>",
+    ),
     // 1: completely blank
     ("0 0 612 792", 0, "", ""),
     // 2: draws everywhere
-    ("0 0 612 792", 0, "0.2 0.4 0.9 rg 0 0 612 792 re f 1 g BT /F1 40 Tf 50 400 Td (Full) Tj ET", "/Font << /F1 5 0 R >>"),
+    (
+        "0 0 612 792",
+        0,
+        "0.2 0.4 0.9 rg 0 0 612 792 re f 1 g BT /F1 40 Tf 50 400 Td (Full) Tj ET",
+        "/Font << /F1 5 0 R >>",
+    ),
     // 3: small page
-    ("0 0 200 100", 0, "1 0 0 rg 10 10 50 30 re f BT /F1 10 Tf 5 80 Td (small) Tj ET", "/Font << /F1 5 0 R >>"),
+    (
+        "0 0 200 100",
+        0,
+        "1 0 0 rg 10 10 50 30 re f BT /F1 10 Tf 5 80 Td (small) Tj ET",
+        "/Font << /F1 5 0 R >>",
+    ),
     // 4: rotated page with a stroke and text at the bottom
-    ("0 0 612 792", 90, "0 G 4 w 20 20 m 300 40 l S BT /F1 18 Tf 30 30 Td (rot) Tj ET", "/Font << /F1 5 0 R >>"),
+    (
+        "0 0 612 792",
+        90,
+        "0 G 4 w 20 20 m 300 40 l S BT /F1 18 Tf 30 30 Td (rot) Tj ET",
+        "/Font << /F1 5 0 R >>",
+    ),
     // 5: text only in the middle band, a clip, and a white rect
-    ("0 0 612 792", 0, "q 100 300 300 100 re W n BT /F1 30 Tf 90 340 Td (clipped text) Tj ET Q 1 g 0 0 50 50 re f", "/Font << /F1 5 0 R >>"),
+    (
+        "0 0 612 792",
+        0,
+        "q 100 300 300 100 re W n BT /F1 30 Tf 90 340 Td (clipped text) Tj ET Q 1 g 0 0 50 50 re f",
+        "/Font << /F1 5 0 R >>",
+    ),
     // 6: transparency and a blend mode (hayro redoes the page without the direct shortcuts)
-    ("0 0 612 792", 0, "BT /F1 12 Tf 72 700 Td (blend) Tj ET /GS1 gs 1 0 0 rg 100 100 200 200 re f", "/Font << /F1 5 0 R >> /ExtGState << /GS1 << /BM /Multiply /ca 0.5 >> >>"),
+    (
+        "0 0 612 792",
+        0,
+        "BT /F1 12 Tf 72 700 Td (blend) Tj ET /GS1 gs 1 0 0 rg 100 100 200 200 re f",
+        "/Font << /F1 5 0 R >> /ExtGState << /GS1 << /BM /Multiply /ca 0.5 >> >>",
+    ),
     // 7: text on the bottom rows only
-    ("0 0 612 792", 0, "BT /F1 9 Tf 10 3 Td (bottom edge) Tj ET", "/Font << /F1 5 0 R >>"),
+    (
+        "0 0 612 792",
+        0,
+        "BT /F1 9 Tf 10 3 Td (bottom edge) Tj ET",
+        "/Font << /F1 5 0 R >>",
+    ),
     // 8: odd height (not a multiple of the 4 pixel tile height), shading-free thin lines
-    ("0 0 301 203", 0, "0 G 0.1 w 0 0 m 301 203 l S BT /F1 11 Tf 3 190 Td (odd) Tj ET", "/Font << /F1 5 0 R >>"),
+    (
+        "0 0 301 203",
+        0,
+        "0 G 0.1 w 0 0 m 301 203 l S BT /F1 11 Tf 3 190 Td (odd) Tj ET",
+        "/Font << /F1 5 0 R >>",
+    ),
     // 9: white-on-white content (draws, but leaves the page white)
-    ("0 0 612 792", 0, "1 g 100 100 300 300 re f BT /F1 20 Tf 120 200 Td (white) Tj ET", "/Font << /F1 5 0 R >>"),
+    (
+        "0 0 612 792",
+        0,
+        "1 g 100 100 300 300 re f BT /F1 20 Tf 120 200 Td (white) Tj ET",
+        "/Font << /F1 5 0 R >>",
+    ),
 ];
 
 fn build() -> Vec<u8> {
@@ -49,7 +94,11 @@ fn build() -> Vec<u8> {
         ));
         kids.push(format!("{page_id} 0 R"));
     }
-    objs[2] = format!("<< /Type /Pages /Count {} /Kids [{}] >>", PAGES.len(), kids.join(" "));
+    objs[2] = format!(
+        "<< /Type /Pages /Count {} /Kids [{}] >>",
+        PAGES.len(),
+        kids.join(" ")
+    );
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut offsets = vec![0usize];
     for (i, body) in objs.iter().enumerate().skip(1) {
@@ -62,8 +111,11 @@ fn build() -> Vec<u8> {
         out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
     out.extend_from_slice(
-        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len())
-            .as_bytes(),
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len()
+        )
+        .as_bytes(),
     );
     out
 }
@@ -72,7 +124,10 @@ fn check(doc: &Document, buf: &mut RenderBuffer, page: usize, dpi: f32, what: &s
     let (w, h) = doc.render_into_buffer(page, dpi, buf).unwrap();
     let fresh = doc.render(page, dpi).unwrap();
     assert_eq!((w, h), (fresh.width, fresh.height), "{what}: size");
-    assert!(buf.data == fresh.rgba, "{what}: page {page} at {dpi} dpi differs from a fresh render");
+    assert!(
+        buf.data == fresh.rgba,
+        "{what}: page {page} at {dpi} dpi differs from a fresh render"
+    );
 }
 
 #[test]

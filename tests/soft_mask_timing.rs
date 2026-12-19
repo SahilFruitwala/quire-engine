@@ -197,7 +197,6 @@ fn resources() -> String {
     )
 }
 
-
 fn objects() -> Vec<String> {
     let mut objs = shared_objects();
     objs.extend(mask_objects());
@@ -208,7 +207,10 @@ fn time_case(name: &str, pdf: &[u8]) {
     let doc = Document::open(pdf.to_vec(), None).expect("parse");
     for dpi in DPIS {
         let _ = doc.render(0, dpi).expect("render");
-        let n: usize = std::env::var("QUIRE_SMASK_N").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        let n: usize = std::env::var("QUIRE_SMASK_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40);
         let t = std::time::Instant::now();
         for _ in 0..n {
             let _ = doc.render(0, dpi).expect("render");
@@ -247,7 +249,10 @@ fn soft_mask_timing() {
             continue;
         }
         let content = format!("{BACKGROUND}\nq /M{m} gs 0.1 0.3 0.8 rg 0 0 612 792 re f Q");
-        time_case(&format!("{mask}/page_fill"), &pdf(&objs, &content, &resources));
+        time_case(
+            &format!("{mask}/page_fill"),
+            &pdf(&objs, &content, &resources),
+        );
     }
     let content = format!("{BACKGROUND}\n{}", {
         let v: Vec<String> = OBJECTS.iter().map(|(_, c)| format!("q {c} Q")).collect();
@@ -294,7 +299,11 @@ fn dump_light_pdf() {
     let content = format!(
         "{BACKGROUND}\nq /M1 gs 0.8 0.1 0.2 rg 200 300 60 40 re f 0.1 0.6 0.2 rg 60 60 120 300 re f Q"
     );
-    std::fs::write(format!("{dir}/light.pdf"), pdf(&objects(), &content, &resources())).unwrap();
+    std::fs::write(
+        format!("{dir}/light.pdf"),
+        pdf(&objects(), &content, &resources()),
+    )
+    .unwrap();
 }
 
 /// Alternating masked renders of different sizes on long-lived documents must give the same

@@ -119,10 +119,12 @@ pub fn read_annotations(
 ) -> Result<Vec<AnnotationInfo>, EngineError> {
     let pdf = doc.pdf();
     let pages = pdf.pages();
-    let page = pages.get(page_index).ok_or_else(|| EngineError::PageOutOfRange {
-        page: page_index,
-        count: pages.len(),
-    })?;
+    let page = pages
+        .get(page_index)
+        .ok_or_else(|| EngineError::PageOutOfRange {
+            page: page_index,
+            count: pages.len(),
+        })?;
     let xref = pdf.xref();
     let Some(annots) = page.raw().get::<Array<'_>>(ANNOTS) else {
         return Ok(Vec::new());
@@ -591,7 +593,10 @@ fn add_page_ext_gstate(builder: &mut PdfBuilder, page_id: u32, name: &[u8], gs_i
     }
 }
 
-pub(crate) fn build_image_xobject(builder: &mut PdfBuilder, bytes: &[u8]) -> Result<u32, EngineError> {
+pub(crate) fn build_image_xobject(
+    builder: &mut PdfBuilder,
+    bytes: &[u8],
+) -> Result<u32, EngineError> {
     if bytes.starts_with(&[0xFF, 0xD8]) {
         // JPEG: parse SOF marker for dimensions and channels, embed raw DCTDecode stream.
         let (w, h, comps) = parse_jpeg_dimensions(bytes)

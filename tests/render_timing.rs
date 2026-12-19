@@ -55,7 +55,9 @@ fn build_pdf(contents: &[String]) -> Vec<u8> {
 fn lines(size: f32, n: usize) -> String {
     let mut s = format!("BT /F1 {size} Tf {} TL 30 760 Td\n", size * 1.2);
     for l in 0..n {
-        s += &format!("(Line {l}: Sphinx of black quartz, judge my vow 0123456789 and more text to fill) '\n");
+        s += &format!(
+            "(Line {l}: Sphinx of black quartz, judge my vow 0123456789 and more text to fill) '\n"
+        );
     }
     s + "ET\n"
 }

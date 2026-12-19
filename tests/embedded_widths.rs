@@ -70,7 +70,10 @@ fn pdf(font: &[u8], widths: &str) -> Vec<u8> {
     for text in texts {
         let page = objs.len() + 1;
         kids += &format!("{page} 0 R ");
-        let content = format!("BT /F1 13 Tf 30 700 Td ({}) Tj 0 -30 Td (second line, {text}) Tj ET", text.replace('(', "\\(").replace(')', "\\)"));
+        let content = format!(
+            "BT /F1 13 Tf 30 700 Td ({}) Tj 0 -30 Td (second line, {text}) Tj ET",
+            text.replace('(', "\\(").replace(')', "\\)")
+        );
         objs.push(
             format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
@@ -101,7 +104,8 @@ fn advances_read_from_the_font_program_are_memoized_exactly() {
         return;
     };
     let bytes = pdf(&font, "");
-    let render = |doc: &Document, page: usize, dpi: f32| fnv1a(&doc.render(page, dpi).unwrap().rgba);
+    let render =
+        |doc: &Document, page: usize, dpi: f32| fnv1a(&doc.render(page, dpi).unwrap().rgba);
     for dpi in [72.0, 150.0] {
         let fresh = |page: usize| {
             let doc = Document::open(bytes.clone(), None).unwrap();
@@ -110,7 +114,11 @@ fn advances_read_from_the_font_program_are_memoized_exactly() {
         // Pages in an order that reuses codes across pages and renders a page twice.
         let doc = Document::open(bytes.clone(), None).unwrap();
         for page in [2, 0, 1, 0, 2, 1] {
-            assert_eq!(render(&doc, page, dpi), fresh(page), "page {page} at {dpi} dpi");
+            assert_eq!(
+                render(&doc, page, dpi),
+                fresh(page),
+                "page {page} at {dpi} dpi"
+            );
         }
     }
 }

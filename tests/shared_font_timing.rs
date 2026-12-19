@@ -36,7 +36,6 @@ fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
     s
 }
 
-
 fn multi_pdf(font: &[u8], file_key: &str, pages: usize, lines: usize) -> Vec<u8> {
     multi_pdf_text(font, file_key, pages, lines, false)
 }
@@ -67,7 +66,10 @@ fn multi_pdf_text(font: &[u8], file_key: &str, pages: usize, lines: usize, short
             if short {
                 c += &format!("BT /F1 11 Tf 40 {} Td (Hi) Tj ET\n", 760 - l * 18);
             } else {
-                c += &format!("BT /F1 11 Tf 40 {} Td (Page {p} line {l}: Sphinx of black quartz, judge my vow 0123456789) Tj ET\n", 760 - l * 18);
+                c += &format!(
+                    "BT /F1 11 Tf 40 {} Td (Page {p} line {l}: Sphinx of black quartz, judge my vow 0123456789) Tj ET\n",
+                    760 - l * 18
+                );
             }
         }
         let page_id = 6 + p * 2;
@@ -99,7 +101,9 @@ fn run(name: &str, pdf: &[u8], dpi: f32) {
             later = (total - f) / 39.0;
         }
     }
-    println!("{name:<12} {dpi:>5} dpi  total {best_total:8.3} ms  first {first:7.3} ms  later/page {later:7.3} ms");
+    println!(
+        "{name:<12} {dpi:>5} dpi  total {best_total:8.3} ms  first {first:7.3} ms  later/page {later:7.3} ms"
+    );
 }
 
 #[test]
@@ -125,7 +129,9 @@ fn spin() {
     let end = Instant::now() + std::time::Duration::from_secs(10);
     while Instant::now() < end {
         let d = Document::open(pdf.clone(), None).unwrap();
-        for p in 0..40 { d.render_into(p, 150.0, &mut buf).unwrap(); }
+        for p in 0..40 {
+            d.render_into(p, 150.0, &mut buf).unwrap();
+        }
     }
 }
 
@@ -134,8 +140,14 @@ fn spin() {
 #[test]
 #[ignore]
 fn spin_warm() {
-    let lines: usize = std::env::var("SPIN_LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-    let dpi: f32 = std::env::var("SPIN_DPI").ok().and_then(|v| v.parse().ok()).unwrap_or(150.0);
+    let lines: usize = std::env::var("SPIN_LINES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    let dpi: f32 = std::env::var("SPIN_DPI")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(150.0);
     let tt = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf").unwrap();
     let pdf = multi_pdf(&tt, "FontFile2", 40, lines);
     let mut buf = Vec::new();
@@ -156,8 +168,14 @@ fn spin_warm() {
 #[test]
 #[ignore]
 fn spin_cold() {
-    let lines: usize = std::env::var("SPIN_LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-    let dpi: f32 = std::env::var("SPIN_DPI").ok().and_then(|v| v.parse().ok()).unwrap_or(72.0);
+    let lines: usize = std::env::var("SPIN_LINES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    let dpi: f32 = std::env::var("SPIN_DPI")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(72.0);
     let tt = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf").unwrap();
     let short = std::env::var("SPIN_SHORT").is_ok();
     let pdf = multi_pdf_text(&tt, "FontFile2", 40, lines, short);
@@ -171,7 +189,10 @@ fn spin_cold() {
         }
         passes += 1;
     }
-    println!("cold {lines} lines {dpi} dpi: {:.3} ms per pass", t0.elapsed().as_secs_f64() * 1000.0 / f64::from(passes));
+    println!(
+        "cold {lines} lines {dpi} dpi: {:.3} ms per pass",
+        t0.elapsed().as_secs_f64() * 1000.0 / f64::from(passes)
+    );
 }
 
 /// Per-page fixed cost: 40-page documents with no text, one two-glyph line, and a full line,
@@ -181,7 +202,11 @@ fn spin_cold() {
 fn fixed_cost() {
     let tt = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf").unwrap();
     for dpi in [72.0, 150.0] {
-        for (name, lines, short) in [("blank", 0, false), ("1 x \"Hi\"", 1, true), ("1 full line", 1, false)] {
+        for (name, lines, short) in [
+            ("blank", 0, false),
+            ("1 x \"Hi\"", 1, true),
+            ("1 full line", 1, false),
+        ] {
             let pdf = multi_pdf_text(&tt, "FontFile2", 40, lines, short);
             let (mut first, mut rest) = (f64::MAX, f64::MAX);
             let mut buf = quire_engine::RenderBuffer::new();
@@ -198,7 +223,9 @@ fn fixed_cost() {
                 first = first.min(f);
                 rest = rest.min(r);
             }
-            println!("{name:<12} {dpi:>5} dpi  first page {first:7.1} us   later pages {rest:7.1} us each");
+            println!(
+                "{name:<12} {dpi:>5} dpi  first page {first:7.1} us   later pages {rest:7.1} us each"
+            );
         }
     }
 }

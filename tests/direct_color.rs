@@ -4,7 +4,6 @@
 //! over colored and white backgrounds, overlapping glyphs, clips, sizes from tiny to huge,
 //! and several fonts, at several resolutions.
 
-
 use std::sync::Arc;
 
 use hayro::hayro_interpret::InterpreterSettings;
@@ -138,7 +137,6 @@ fn reference_render(data: &[u8], page_index: usize, dpi: f32) -> (u32, u32, Vec<
     );
     (w, h, pixmap.take_rgba8(ImageAlphaType::Alpha))
 }
-
 
 fn colored_pages() -> Vec<Page> {
     let mut pages = Vec::new();
