@@ -11,7 +11,7 @@ Prerequisites:
 - Rust stable (1.92 or newer) with the `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`
 - `wasm-bindgen-cli` at exactly 0.2.130: `cargo install wasm-bindgen-cli --version 0.2.130 --locked`
 - Node.js 22 or newer
-- Optional: `wasm-opt` (Binaryen) on `PATH`; `scripts/build-wasm.sh` runs it when present to shrink the binary
+- `wasm-opt` (Binaryen) on `PATH`; `scripts/build-wasm.sh` requires it for the release WASM build (Homebrew: `brew install binaryen`)
 
 ```sh
 npm run build:wasm

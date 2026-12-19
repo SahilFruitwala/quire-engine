@@ -32,6 +32,26 @@ jobs:
       - name: Install wasm-bindgen-cli
         run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
 
+      # GitHub-hosted runners do not ship wasm-opt. Pin Binaryen so the
+      # release WASM build matches local `wasm-opt` 133.
+      - name: Install Binaryen (wasm-opt)
+        env:
+          BINARYEN_VERSION: "133"
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) asset=x86_64-linux ;;
+            aarch64) asset=aarch64-linux ;;
+            *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          tarball="binaryen-version_${BINARYEN_VERSION}-${asset}.tar.gz"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/${tarball}" -o "/tmp/${tarball}"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/${tarball}.sha256" -o "/tmp/${tarball}.sha256"
+          (cd /tmp && sha256sum -c "${tarball}.sha256")
+          tar -xzf "/tmp/${tarball}" -C /tmp
+          echo "/tmp/binaryen-version_${BINARYEN_VERSION}/bin" >> "$GITHUB_PATH"
+          "/tmp/binaryen-version_${BINARYEN_VERSION}/bin/wasm-opt" --version
+
       - name: Build WASM package
         run: npm run build:wasm
 
