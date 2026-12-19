@@ -669,6 +669,19 @@ fn flatten_page_widgets(builder: &mut PdfBuilder, page_id: u32) {
 }
 
 pub(crate) fn append_content_stream(builder: &mut PdfBuilder, page_id: u32, stream_id: u32) {
+    append_content_stream_closing(builder, page_id, stream_id, 0);
+}
+
+/// Like [`append_content_stream`], but the original content is closed with `1 + unbalanced_q`
+/// `Q` operators, so content that leaves `unbalanced_q` extra `q`s open still cannot leak its
+/// graphics state (CTM, clip, colours) into the appended stream.
+pub(crate) fn append_content_stream_closing(
+    builder: &mut PdfBuilder,
+    page_id: u32,
+    stream_id: u32,
+    unbalanced_q: usize,
+) {
+    let closing = b"\nQ\n".repeat(1 + unbalanced_q);
     let existing = builder
         .get(page_id)
         .and_then(|p| p.dict_get(b"Contents"))
@@ -682,7 +695,7 @@ pub(crate) fn append_content_stream(builder: &mut PdfBuilder, page_id: u32, stre
             });
             let q_close = builder.add(PdfObj::Stream {
                 dict: Vec::new(),
-                data: b"\nQ\n".to_vec(),
+                data: closing.clone(),
             });
             let mut next = vec![PdfObj::Ref(q_open)];
             if let Some(PdfObj::Array(arr)) = builder.get(r).cloned() {
@@ -701,7 +714,7 @@ pub(crate) fn append_content_stream(builder: &mut PdfBuilder, page_id: u32, stre
             });
             let q_close = builder.add(PdfObj::Stream {
                 dict: Vec::new(),
-                data: b"\nQ\n".to_vec(),
+                data: closing.clone(),
             });
             let mut next = Vec::with_capacity(arr.len() + 3);
             next.push(PdfObj::Ref(q_open));
