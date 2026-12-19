@@ -37,3 +37,62 @@ jobs:
 
       - name: Node & Worker E2E tests
         run: npm test
+
+  # Runs on every push to master once the checks above pass. The bump comes from
+  # #major / #minor / #patch in the merge commit message (see README, "Versioning").
+  release:
+    needs: rust-and-wasm
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && !startsWith(github.event.head_commit.message, 'chore(release):')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    env:
+      # Logins allowed to skip a release with #skip. Set the repo variable
+      # RELEASE_SKIP_USERS (comma separated) to change it.
+      RELEASE_SKIP_USERS: ${{ vars.RELEASE_SKIP_USERS || github.repository_owner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Decide version
+        id: plan
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          latest=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)
+          if [ -n "$latest" ]; then
+            current=${latest#v}
+          else
+            current=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          fi
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          node scripts/release.mjs plan --message "$MESSAGE" --actor "$ACTOR" --current "$current" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Bump, commit, tag
+        if: steps.plan.outputs.bump != 'none'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          node scripts/release.mjs apply --version "$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock package.json
+          git commit -m "chore(release): v$VERSION [skip ci]"
+          git tag "v$VERSION"
+          git push origin HEAD:master "v$VERSION"
+
+      - name: GitHub release
+        if: steps.plan.outputs.bump != 'none'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: gh release create "v$VERSION" --title "v$VERSION" --generate-notes

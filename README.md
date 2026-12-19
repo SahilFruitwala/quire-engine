@@ -397,6 +397,22 @@ State as of this release:
 - `saveToTarget` does not trim vector content; it only applies lossless compression and image recompression.
 - CCITT G4 output is not implemented; scanned two-tone images are stored as 1-bit Flate.
 
+## Versioning
+
+Versions follow [semver](https://semver.org). Every push to `master` that passes CI is released automatically: the `release` job in `.github/workflows/ci.yml` bumps `Cargo.toml`, `Cargo.lock` and `package.json`, commits `chore(release): vX.Y.Z`, tags `vX.Y.Z` and creates a GitHub release. The latest `v*` tag is the current version; before the first tag it is the version in `Cargo.toml` (`0.1.0`).
+
+Put one marker in the PR title (a squash merge carries it into the commit message):
+
+| Marker | Bump | Use for |
+| --- | --- | --- |
+| `#major` | `1.2.3` → `2.0.0` | breaking API changes |
+| `#minor` | `1.2.3` → `1.3.0` | new API, backwards compatible |
+| `#patch` | `1.2.3` → `1.2.4` | fixes. This is also the default when there is no marker. |
+
+If several are present the highest wins. The project is in `0.x`: the API can still change, so use `#minor` for features and breaking changes until `1.0.0` is a deliberate decision (`#major` from `0.x` jumps straight to `1.0.0`).
+
+**Skipping a release.** Add `#skip` (or `[skip release]`) to push to `master` without a new version, for example docs or CI tweaks. It only works for logins listed in the `RELEASE_SKIP_USERS` repository variable (comma separated; default: the repository owner). For anyone else the marker is ignored and a patch release is made.
+
 ## License
 
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
