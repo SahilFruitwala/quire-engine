@@ -52,7 +52,7 @@
   },
   "scripts": {
     "build:wasm": "bash scripts/build-wasm.sh",
-    "test": "node --test test/engine.test.mjs test/worker.test.mjs",
+    "test": "node --test test/engine.test.mjs test/worker.test.mjs test/release.test.mjs",
     "test:compare": "node test/compare.mjs",
     "test:evals": "node test/quire-evals.mjs",
     "check": "bash scripts/check.sh",

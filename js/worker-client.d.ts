@@ -6,6 +6,7 @@ import type {
   EncryptOptions,
   FillFormOptions,
   FormField,
+  FromImagesOptions,
   ImageStamp,
   MergeInput,
   Metadata,
@@ -18,7 +19,9 @@ import type {
   PageSize,
   RedactOptions,
   RenderedInto,
+  RenderAllOptions,
   RenderedPage,
+  RenderedPageAt,
   RenderTarget,
   SaveDocumentOptions,
   SaveOptions,
@@ -34,6 +37,8 @@ export interface WorkerDocumentHandle {
   readonly pageCount: number;
   pageSize(page: number): Promise<PageSize>;
   render(page: number, dpi?: number): Promise<RenderedPage>;
+  /** Render several pages in one round trip; every pixel buffer is transferred, not copied. */
+  renderAll(dpi?: number, options?: RenderAllOptions): Promise<RenderedPageAt[]>;
   /**
    * Render into a caller-owned buffer without allocating a pixel array per page. The buffer is
    * TRANSFERRED to the worker and back: the `out` you pass is detached (length 0) once this is
@@ -88,5 +93,6 @@ export declare class EngineWorkerClient {
   open(data: Uint8Array | ArrayBuffer, options?: OpenOptions): Promise<WorkerDocumentHandle>;
   merge(inputs: MergeInput[], options?: SaveOptions): Promise<Uint8Array>;
   createBlank(width?: number, height?: number): Promise<Uint8Array>;
+  fromImages(images: Array<Uint8Array | ArrayBuffer>, options?: FromImagesOptions): Promise<Uint8Array>;
   terminate(): void;
 }

@@ -1,8 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
-import { QuireEngineError, createBlank, merge, open } from "../pkg/node.js";
-import { containsText, photoPdf } from "./image-pdf.mjs";
+import { QuireEngineError, createBlank, fromImages, merge, open } from "../pkg/node.js";
+import { containsText, photoPdf, solidPng } from "./image-pdf.mjs";
 
 const DEJAVU = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 const UNICODE_SAMPLE = "Héllo Привет Ωμέγα";
@@ -599,6 +599,39 @@ describe("quire-engine WASM E2E", () => {
       [1, 150],
     ];
 
+    it("renderAll renders every page, or the given pages, exactly as render does", () => {
+      const doc = renderTestDoc();
+      try {
+        const all = doc.renderAll(72);
+        assert.deepEqual(all.map((p) => p.page), [0, 1]);
+        for (const p of all) {
+          const one = doc.render(p.page, 72);
+          assert.equal(p.width, one.width);
+          assert.equal(p.height, one.height);
+          assert.ok(Buffer.from(p.data).equals(Buffer.from(one.data)), `page ${p.page}`);
+        }
+        assert.notEqual(all[0].data.buffer, all[1].data.buffer, "each page owns its buffer");
+
+        const picked = doc.renderAll(36, { pages: [1, 0, 1] });
+        assert.deepEqual(picked.map((p) => p.page), [1, 0, 1]);
+        assert.ok(Buffer.from(picked[0].data).equals(Buffer.from(picked[2].data)));
+        assert.deepEqual(doc.renderAll(72, { pages: [] }), []);
+
+        const sizes = doc.renderAll().map(({ width, height }) => ({ width, height }));
+        assert.deepEqual(sizes, [doc.renderSize(0), doc.renderSize(1)], "dpi defaults to 150");
+
+        for (const pages of [[2], [-1], [0.5], ["0"], 1]) {
+          assert.throws(
+            () => doc.renderAll(72, { pages }),
+            (err) => err instanceof QuireEngineError && err.code === "invalid-argument",
+            JSON.stringify(pages),
+          );
+        }
+      } finally {
+        doc.free();
+      }
+    });
+
     it("renderView matches render byte for byte and reports the same size", () => {
       const doc = renderTestDoc();
       try {
@@ -1042,6 +1075,84 @@ describe("render size", () => {
       } finally {
         doc.free();
       }
+    });
+  });
+  describe("fromImages", () => {
+    const invalid = (fn, code, pattern) =>
+      assert.throws(
+        fn,
+        (err) =>
+          err instanceof QuireEngineError &&
+          err.code === code &&
+          (pattern === undefined || pattern.test(err.message)),
+      );
+
+    it("makes one page per image, in order, sized by dpi", () => {
+      const pdf = fromImages([solidPng(96, 48), solidPng(48, 96, [0, 0, 255])]);
+      assert.ok(pdf instanceof Uint8Array);
+      const doc = open(pdf);
+      try {
+        assert.equal(doc.pageCount, 2);
+        assert.deepEqual(doc.pageSize(0), { width: 72, height: 36 });
+        assert.deepEqual(doc.pageSize(1), { width: 36, height: 72 });
+        const { width, data } = doc.render(1, 72);
+        assert.deepEqual(Array.from(data.slice(((20 * width) + 10) * 4, ((20 * width) + 10) * 4 + 3)), [0, 0, 255]);
+      } finally {
+        doc.free();
+      }
+      const same = fromImages([solidPng(10, 10)], { dpi: 72, compress: true });
+      const small = open(same);
+      assert.equal(small.pageSize(0).width, 10);
+      small.free();
+    });
+
+    it("accepts ArrayBuffer input and fits fixed paper with a margin", () => {
+      const png = solidPng(200, 100);
+      const buffer = png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength);
+      const doc = open(fromImages([buffer], { pageSize: "A4", margin: 36 }));
+      try {
+        const { width, height } = doc.pageSize(0);
+        assert.ok(Math.abs(width - 841.89) < 0.02 && Math.abs(height - 595.28) < 0.02);
+        const img = doc.render(0, 72);
+        const at = (x, y) => Array.from(img.data.slice((y * img.width + x) * 4, (y * img.width + x) * 4 + 3));
+        assert.deepEqual(at(10, 10), [255, 255, 255]);
+        assert.deepEqual(at(420, 300), [255, 0, 0]);
+      } finally {
+        doc.free();
+      }
+    });
+
+    it("takes a custom [width, height] page size and turns it to match the image", () => {
+      const doc = open(fromImages([solidPng(20, 40)], { pageSize: [300, 200] }));
+      try {
+        assert.deepEqual(doc.pageSize(0), { width: 200, height: 300 });
+      } finally {
+        doc.free();
+      }
+    });
+
+    it("rejects bad input with stable error codes", () => {
+      invalid(() => fromImages([]), "invalid-argument");
+      invalid(() => fromImages("nope"), "invalid-argument");
+      invalid(() => fromImages([solidPng(2, 2), "text"]), "invalid-argument");
+      invalid(() => fromImages([solidPng(2, 2)], { pageSize: "tabloid" }), "invalid-argument");
+      invalid(() => fromImages([solidPng(2, 2)], { pageSize: [1, 2, 3] }), "invalid-argument");
+      invalid(() => fromImages([solidPng(2, 2)], { margin: -1 }), "invalid-argument");
+      invalid(() => fromImages([solidPng(2, 2)], { margin: "1" }), "invalid-argument");
+      invalid(() => fromImages([solidPng(2, 2)], { dpi: 0 }), "invalid-argument");
+      invalid(() => fromImages([solidPng(2, 2)], { pageSize: [0, 100] }), "invalid-argument");
+      invalid(() => fromImages([solidPng(2, 2)], { pageSize: "a4", margin: 500 }), "invalid-argument");
+      invalid(() => fromImages([solidPng(2, 2), Uint8Array.of(1, 2, 3)]), "unsupported", /image 1:/);
+      invalid(
+        () => fromImages([solidPng(8, 8).subarray(0, 40)]),
+        "invalid-argument",
+        /image 0:/,
+      );
+      invalid(
+        () => fromImages([Uint8Array.of(0x49, 0x49, 0x2a, 0x00, 8, 0, 0, 0)]),
+        "unsupported",
+        /TIFF/,
+      );
     });
   });
 });

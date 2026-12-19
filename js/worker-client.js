@@ -75,6 +75,7 @@ export class EngineWorkerClient {
       pageCount,
       pageSize: (page) => this.#call("pageSize", docId, { page }),
       render: (page, dpi = 150) => this.#call("render", docId, { page, dpi }),
+      renderAll: (dpi = 150, options) => this.#call("renderAll", docId, { dpi, options }),
       renderInto: (page, dpi, out) =>
         renderIntoWorker((...args) => this.#call(...args), docId, page, dpi ?? 150, out),
       text: (page) => this.#call("text", docId, { page }),
@@ -156,6 +157,13 @@ export class EngineWorkerClient {
 
   merge(inputs, options) {
     return this.#call("merge", null, { inputs, options });
+  }
+
+  fromImages(images, options) {
+    // Copy each image into an exact-length buffer so a view never drags its whole backing
+    // buffer through postMessage; the caller keeps its own bytes.
+    const sent = Array.isArray(images) ? images.map(cloneFont) : images;
+    return this.#call("fromImages", null, { images: sent, options });
   }
 
   createBlank(width = 612, height = 792) {

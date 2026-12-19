@@ -11,7 +11,7 @@ Prerequisites:
 - Rust stable (1.92 or newer) with the `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`
 - `wasm-bindgen-cli` at exactly 0.2.130: `cargo install wasm-bindgen-cli --version 0.2.130 --locked`
 - Node.js 22 or newer
-- Optional: `wasm-opt` (Binaryen) on `PATH`; `scripts/build-wasm.sh` runs it when present to shrink the binary
+- `wasm-opt` (Binaryen) on `PATH`; `scripts/build-wasm.sh` requires it for the release WASM build (Homebrew: `brew install binaryen`)
 
 ```sh
 npm run build:wasm
@@ -122,6 +122,26 @@ Types live in `js/index.d.ts` (shipped as `pkg/index.d.ts`). In the worker clien
 | `open(data, { password? })` | Returns an `EngineDocument`. Accepts `Uint8Array` or `ArrayBuffer`. |
 | `merge(inputs, options?)` | Each input is bytes or `{ data, password?, pages? }` (0-based page selection and order). Merging, splitting, extracting and reordering all use this path. |
 | `createBlank(width?, height?)` | A one-page blank PDF. |
+| `fromImages(images, options?)` | One page per image, in order. Images are `Uint8Array` or `ArrayBuffer` (JPEG, PNG, BMP, GIF; detected by signature). See [Images to PDF](#images-to-pdf). |
+
+### Images to PDF
+
+```js
+const pdf = fromImages([jpegBytes, pngBytes], {
+  pageSize: "a4",   // "image" (default) | "a4" | "a3" | "a5" | "letter" | "legal" | [width, height] in points
+  margin: 18,       // points on every side, default 0
+  dpi: 96,          // for images without their own resolution, default 96
+  compress: false,  // SaveOptions
+});
+```
+
+- `pageSize: "image"`: each page is the image's pixel size at its own resolution (JFIF density, PNG `pHYs`, BMP) or `dpi`, plus `margin` on every side. A page side over 14,400 pt scales the whole page down uniformly.
+- A paper name or `[width, height]`: the page is turned to match each image (landscape for a landscape image, portrait for portrait; a square image keeps the orientation you gave), and the image is scaled up or down to fit inside the margins, centred, keeping its aspect ratio. Paper sizes: A4 595.28x841.89, A3 841.89x1190.55, A5 419.53x595.28, Letter 612x792, Legal 612x1008 (points).
+- JPEG (baseline, extended and progressive; 8-bit gray, RGB or CMYK) is embedded byte for byte as `/DCTDecode`; Adobe CMYK JPEGs get the `/Decode` inversion they need. Lossless, hierarchical, arithmetic-coded and 12-bit JPEGs are `unsupported`.
+- PNG gray, RGB and palette images (any bit depth, `tRNS` colour keys included) keep their compressed data; interlaced PNGs and PNGs with an alpha channel or palette transparency are decoded to 8-bit with a soft mask when something is see-through. Corrupt or truncated PNGs fail up front.
+- BMP (uncompressed 8-bit palette, 24-bit, 32-bit) and the first frame of a GIF are decoded. TIFF, WebP, HEIC and anything unrecognised is `unsupported`.
+- EXIF orientation (JPEG `APP1`, PNG `eXIf`) is applied by the placement matrix, never by re-encoding; the page has the displayed size.
+- Errors about one image start with `image N:` (0-based). An empty list, a negative margin, `dpi <= 0`, a non-finite or non-positive page size and margins that leave no room are `invalid-argument`.
 
 ### Reading
 
@@ -130,6 +150,7 @@ Types live in `js/index.d.ts` (shipped as `pkg/index.d.ts`). In the worker clien
 | `pageCount` | Number of pages. |
 | `pageSize(page)` | `{ width, height }` in points, upright (accounts for `/CropBox`, `/Rotate`, `/UserUnit`). |
 | `render(page, dpi = 150)` | `{ width, height, data }`, RGBA8 on an opaque white background (alpha is always 255, so straight and premultiplied are identical). `data` is a new `Uint8Array` you own. Output is capped at 16384 px per axis. |
+| `renderAll(dpi = 150, { pages? })` | `[{ page, width, height, data }]`: every page in order, or the 0-based `pages` given (any order, repeats allowed), each rendered as `render` does. The page list is checked before anything is drawn. Every bitmap is held at once (8.4 MB for a Letter page at 150 dpi), so loop over `render` for long documents. In the worker client it is one round trip and every buffer is transferred. |
 | `renderView(page, dpi = 150)` | `{ width, height, data }` with no copy: `data` is a `Uint8ClampedArray` view into WASM memory over a buffer the document reuses. See "Rendering without copies". |
 | `renderInto(page, dpi, out)` | Renders into your own reusable buffer (`Uint8Array`, `Uint8ClampedArray` such as `ImageData.data`, or `ArrayBuffer`) of at least `width * height * 4` bytes; returns `{ width, height, data }` where `data` views the first `width * height * 4` bytes of `out`. Throws `invalid-argument` before drawing if `out` is too small. |
 | `renderSize(page, dpi = 150)` | `{ width, height }` in pixels that the render methods produce, so you can size `out` first. |
@@ -281,6 +302,7 @@ Failures throw `QuireEngineError` with a stable `code` (also set on errors comin
 | `page-out-of-range` | A page index is outside `0..pageCount`. |
 | `invalid-argument` | A parameter is invalid (for example `dpi <= 0`, an oversized render, opacity outside `0..1`). |
 | `invalid-font` | The supplied font is not a usable TrueType (`glyf`) font. |
+| `unsupported` | A well-formed input uses a format or feature that is not supported (for example a TIFF passed to `fromImages`). |
 | `freed` | The document was already freed. |
 | `not-initialized` | `open`/`merge` was called before `await init()`. |
 | `internal` | Anything else. |
@@ -315,7 +337,7 @@ fn main() -> Result<(), EngineError> {
 }
 ```
 
-Other methods follow the same shape: `save`, `save_with_images`, `save_to_target`, `encrypt`, `Document::merge`, `rotate_pages`, `crop_page`, `insert_blank_page`, `set_metadata`, `set_outline`, `form_fields`, `fill_form`, `fill_form_with_font`, `annotations`, `add_annotations`, `add_annotations_with_font`, `delete_annotation`, `stamp_text`, `stamp_text_with_font`, `stamp_image`, `redact`, `redact_with`, `page_labels`, `page_label`, `set_page_labels`, `attachments`, `attachment_bytes`, `add_attachment`, `remove_attachment`, `signatures`. Errors are `EngineError` values; `EngineError::code()` returns the same stable strings as the table above. The WASM bindings are compiled only for `wasm32` targets.
+Other methods follow the same shape: `save`, `save_with_images`, `save_to_target`, `encrypt`, `Document::merge`, `Document::from_images` (also `images_to_pdf`, with `ImagesOptions`), `rotate_pages`, `crop_page`, `insert_blank_page`, `set_metadata`, `set_outline`, `form_fields`, `fill_form`, `fill_form_with_font`, `annotations`, `add_annotations`, `add_annotations_with_font`, `delete_annotation`, `stamp_text`, `stamp_text_with_font`, `stamp_image`, `redact`, `redact_with`, `page_labels`, `page_label`, `set_page_labels`, `attachments`, `attachment_bytes`, `add_attachment`, `remove_attachment`, `signatures`. Errors are `EngineError` values; `EngineError::code()` returns the same stable strings as the table above. The WASM bindings are compiled only for `wasm32` targets.
 
 ## Testing
 
@@ -374,6 +396,22 @@ State as of this release:
 - Vector redaction removes the whole painted path when it intersects a box (only a fill-only axis-aligned rectangle is cut down to its remaining fragments); non-rectangular paths are not clipped to the box. Large page-background fills are kept.
 - `saveToTarget` does not trim vector content; it only applies lossless compression and image recompression.
 - CCITT G4 output is not implemented; scanned two-tone images are stored as 1-bit Flate.
+
+## Versioning
+
+Versions follow [semver](https://semver.org). Every push to `master` that passes CI is released automatically: the `release` job in `.github/workflows/ci.yml` bumps `Cargo.toml`, `Cargo.lock` and `package.json`, commits `chore(release): vX.Y.Z`, tags `vX.Y.Z` and creates a GitHub release. The latest `v*` tag is the current version; before the first tag it is the version in `Cargo.toml` (`0.1.0`).
+
+Put one marker in the PR title (a squash merge carries it into the commit message):
+
+| Marker | Bump | Use for |
+| --- | --- | --- |
+| `#major` | `1.2.3` → `2.0.0` | breaking API changes |
+| `#minor` | `1.2.3` → `1.3.0` | new API, backwards compatible |
+| `#patch` | `1.2.3` → `1.2.4` | fixes. This is also the default when there is no marker. |
+
+If several are present the highest wins. The project is in `0.x`: the API can still change, so use `#minor` for features and breaking changes until `1.0.0` is a deliberate decision (`#major` from `0.x` jumps straight to `1.0.0`).
+
+**Skipping a release.** Add `#skip` (or `[skip release]`) to push to `master` without a new version, for example docs or CI tweaks. It only works for logins listed in the `RELEASE_SKIP_USERS` repository variable (comma separated; default: the repository owner). For anyone else the marker is ignored and a patch release is made.
 
 ## License
 

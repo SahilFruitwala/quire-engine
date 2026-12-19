@@ -9,6 +9,7 @@ pub mod draw;
 pub mod encrypt;
 pub mod fonts;
 pub mod forms;
+pub mod from_images;
 pub mod images;
 pub mod labels;
 pub mod ops;
@@ -45,6 +46,7 @@ pub use attachments::AttachmentInfo;
 pub use draw::{BlendMode, DrawItem, FillRule, LineCap, LineJoin, PathItem, PathOp};
 pub use encrypt::{EncryptOptions, Permissions};
 pub use forms::FormField;
+pub use from_images::{ImagesOptions, PageSizeSpec, PaperSize, images_to_pdf};
 pub use images::ImageOptions;
 pub use labels::{PageLabelRange, PageLabelStyle};
 pub use ops::{Metadata, OutlineItem, SaveOptions, SearchMatch};
@@ -87,6 +89,9 @@ pub enum EngineError {
     InvalidArgument(String),
     /// Supplied font bytes are not a usable TrueType (`glyf`) font.
     InvalidFont(String),
+    /// A valid input uses a format or feature this engine does not support (for example a TIFF
+    /// passed to [`Document::from_images`] or a 12-bit JPEG).
+    Unsupported(String),
 }
 
 impl EngineError {
@@ -99,6 +104,7 @@ impl EngineError {
             Self::PageOutOfRange { .. } => "page-out-of-range",
             Self::InvalidArgument(_) => "invalid-argument",
             Self::InvalidFont(_) => "invalid-font",
+            Self::Unsupported(_) => "unsupported",
         }
     }
 }
@@ -114,6 +120,7 @@ impl fmt::Display for EngineError {
             }
             Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
             Self::InvalidFont(msg) => write!(f, "invalid font: {msg}"),
+            Self::Unsupported(msg) => write!(f, "unsupported: {msg}"),
         }
     }
 }
@@ -195,6 +202,13 @@ impl Document {
     /// Create a brand-new single-page blank PDF of `width x height` points.
     pub fn create_blank(width: f32, height: f32) -> Result<Vec<u8>, EngineError> {
         ops::create_blank_pdf(width, height)
+    }
+
+    /// Build a PDF with one page per image (JPEG or PNG, plus BMP and GIF), in input order.
+    ///
+    /// See [`from_images`] for the page-size, margin, resolution and EXIF-orientation rules.
+    pub fn from_images(images: &[&[u8]], opts: &ImagesOptions) -> Result<Vec<u8>, EngineError> {
+        from_images::images_to_pdf(images, opts)
     }
 
     /// Number of pages in the document.

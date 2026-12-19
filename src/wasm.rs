@@ -9,7 +9,8 @@ use crate::ops::{
 };
 use crate::text::text_items_to_json;
 use crate::{
-    Document, EngineError, ImageOptions, RedactOptions, RenderBuffer, RenderedPage, TargetOptions,
+    Document, EngineError, ImageOptions, ImagesOptions, PageSizeSpec, PaperSize, RedactOptions,
+    RenderBuffer, RenderedPage, TargetOptions,
 };
 
 fn to_js_err(err: EngineError) -> JsValue {
@@ -747,6 +748,54 @@ impl WasmMerger {
             .map(|(d, sel)| (d, sel.as_deref()))
             .collect();
         Document::merge(&refs, SaveOptions { compress }).map_err(to_js_err)
+    }
+}
+
+/// Collects the images for `fromImages` so JS can hand them over one at a time.
+#[wasm_bindgen]
+pub struct WasmImageList {
+    images: Vec<Vec<u8>>,
+}
+
+#[wasm_bindgen]
+impl WasmImageList {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> WasmImageList {
+        WasmImageList { images: Vec::new() }
+    }
+
+    pub fn add(&mut self, data: Vec<u8>) {
+        self.images.push(data);
+    }
+
+    /// `page_size` is `"image"`, a paper name (`a4`, `a3`, `a5`, `letter`, `legal`) or
+    /// `"custom"`, which uses `width` and `height` (points).
+    pub fn finish(
+        &self,
+        page_size: &str,
+        width: f32,
+        height: f32,
+        margin: f32,
+        dpi: f32,
+        compress: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let page_size = match page_size {
+            "image" => PageSizeSpec::Image,
+            "custom" => PageSizeSpec::Custom(width, height),
+            name => PageSizeSpec::Named(PaperSize::from_name(name).ok_or_else(|| {
+                to_js_err(EngineError::InvalidArgument(format!(
+                    "unknown page size \"{name}\""
+                )))
+            })?),
+        };
+        let refs: Vec<&[u8]> = self.images.iter().map(Vec::as_slice).collect();
+        let opts = ImagesOptions {
+            page_size,
+            margin,
+            dpi,
+            save: SaveOptions { compress },
+        };
+        Document::from_images(&refs, &opts).map_err(to_js_err)
     }
 }
 

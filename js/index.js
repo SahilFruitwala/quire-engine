@@ -1,4 +1,4 @@
-import initWasm, { WasmDocument, WasmMerger, createBlankPdf, wasmMemory } from "./quire_engine.js";
+import initWasm, { WasmDocument, WasmImageList, WasmMerger, createBlankPdf, wasmMemory } from "./quire_engine.js";
 
 let initialized = false;
 let initPromise = null;
@@ -107,6 +107,32 @@ export class EngineDocument {
       height: info[3],
       data: new Uint8Array(wasmBuffer(), info[0], info[1]).slice(),
     };
+  }
+
+  /**
+   * Render several pages at `dpi` (default 150): every page in order, or the 0-based `pages` given
+   * (any order, repeats allowed). Returns `[{ page, width, height, data }]`, one caller-owned RGBA8
+   * buffer per page, as `render` makes them. The page list is checked before anything is drawn.
+   * Every bitmap is held at once (a Letter page at 150 dpi is 8.4 MB), so call `render` in a loop
+   * for long documents.
+   */
+  renderAll(dpi = 150, options) {
+    const total = this.pageCount;
+    let pages;
+    if (options?.pages === undefined) {
+      pages = Array.from({ length: total }, (_, i) => i);
+    } else {
+      if (!Array.isArray(options.pages)) {
+        throw new QuireEngineError("invalid-argument", "pages must be an array of page indices");
+      }
+      pages = options.pages;
+      for (const p of pages) {
+        if (!Number.isInteger(p) || p < 0 || p >= total) {
+          throw new QuireEngineError("invalid-argument", `page ${p} is out of range (0..${total - 1})`);
+        }
+      }
+    }
+    return pages.map((page) => ({ page, ...this.render(page, dpi) }));
   }
 
   /**
@@ -798,5 +824,72 @@ export function createBlank(width = 612, height = 792) {
     return createBlankPdf(width, height);
   } catch (err) {
     throw wrapWasmError(err);
+  }
+}
+
+const PAPER_SIZES = new Set(["a4", "a3", "a5", "letter", "legal"]);
+
+/**
+ * Build a PDF with one page per image, in order. JPEG and PNG (plus BMP and GIF) are detected
+ * by their signature; JPEGs are embedded without re-encoding. EXIF orientation is applied.
+ * @param {Array<Uint8Array | ArrayBuffer>} images
+ * @param {{ pageSize?: "image" | "a4" | "a3" | "a5" | "letter" | "legal" | [number, number], margin?: number, dpi?: number, compress?: boolean }} [options]
+ *   `pageSize` defaults to `"image"` (the image's own size at its resolution, or `dpi`). A paper
+ *   size or `[width, height]` in points is turned to match each image and the image is fitted
+ *   inside `margin` (points, default 0). `dpi` (default 96) applies to images without a resolution.
+ * @returns {Uint8Array}
+ */
+export function fromImages(images, options) {
+  if (!initialized) {
+    throw new QuireEngineError("not-initialized", "quire-engine is not initialized; call await init() first");
+  }
+  if (!Array.isArray(images)) {
+    throw new QuireEngineError("invalid-argument", "images must be an array");
+  }
+  if (images.length === 0) {
+    throw new QuireEngineError("invalid-argument", "at least one image is required");
+  }
+  const opts = options ?? {};
+  let pageSize = "image";
+  let width = 0;
+  let height = 0;
+  if (opts.pageSize !== undefined && opts.pageSize !== null) {
+    if (typeof opts.pageSize === "string") {
+      pageSize = opts.pageSize.toLowerCase();
+      if (pageSize !== "image" && !PAPER_SIZES.has(pageSize)) {
+        throw new QuireEngineError("invalid-argument", `unknown page size "${opts.pageSize}"`);
+      }
+    } else if (
+      Array.isArray(opts.pageSize) &&
+      opts.pageSize.length === 2 &&
+      opts.pageSize.every((n) => typeof n === "number")
+    ) {
+      pageSize = "custom";
+      [width, height] = opts.pageSize;
+    } else {
+      throw new QuireEngineError(
+        "invalid-argument",
+        'pageSize must be "image", a paper name or [width, height]',
+      );
+    }
+  }
+  const number = (value, fallback, name) => {
+    if (value === undefined || value === null) return fallback;
+    if (typeof value !== "number") {
+      throw new QuireEngineError("invalid-argument", `${name} must be a number`);
+    }
+    return value;
+  };
+  const margin = number(opts.margin, 0, "margin");
+  const dpi = number(opts.dpi, 96, "dpi");
+
+  const list = new WasmImageList();
+  try {
+    for (const image of images) list.add(toBytes(image));
+    return list.finish(pageSize, width, height, margin, dpi, Boolean(opts.compress));
+  } catch (err) {
+    throw wrapWasmError(err);
+  } finally {
+    list.free();
   }
 }

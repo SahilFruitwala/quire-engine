@@ -1,4 +1,4 @@
-import { createBlank, init, merge, open } from "./index.js";
+import { createBlank, fromImages, init, merge, open } from "./index.js";
 
 const docs = new Map();
 let nextDocId = 1;
@@ -35,6 +35,10 @@ self.addEventListener("message", async (event) => {
         replyBytes(id, merge(payload.inputs, payload.options));
         break;
       }
+      case "fromImages": {
+        replyBytes(id, fromImages(payload.images, payload.options));
+        break;
+      }
       case "createBlank": {
         replyBytes(id, createBlank(payload?.width, payload?.height));
         break;
@@ -46,6 +50,11 @@ self.addEventListener("message", async (event) => {
       case "render": {
         const rendered = requireDoc(docId).render(payload.page, payload.dpi);
         self.postMessage({ id, ok: true, result: rendered }, [rendered.data.buffer]);
+        break;
+      }
+      case "renderAll": {
+        const pages = requireDoc(docId).renderAll(payload.dpi, payload.options);
+        self.postMessage({ id, ok: true, result: pages }, pages.map((p) => p.data.buffer));
         break;
       }
       case "renderInto": {
