@@ -110,6 +110,32 @@ export class EngineDocument {
   }
 
   /**
+   * Render several pages at `dpi` (default 150): every page in order, or the 0-based `pages` given
+   * (any order, repeats allowed). Returns `[{ page, width, height, data }]`, one caller-owned RGBA8
+   * buffer per page, as `render` makes them. The page list is checked before anything is drawn.
+   * Every bitmap is held at once (a Letter page at 150 dpi is 8.4 MB), so call `render` in a loop
+   * for long documents.
+   */
+  renderAll(dpi = 150, options) {
+    const total = this.pageCount;
+    let pages;
+    if (options?.pages === undefined) {
+      pages = Array.from({ length: total }, (_, i) => i);
+    } else {
+      if (!Array.isArray(options.pages)) {
+        throw new QuireEngineError("invalid-argument", "pages must be an array of page indices");
+      }
+      pages = options.pages;
+      for (const p of pages) {
+        if (!Number.isInteger(p) || p < 0 || p >= total) {
+          throw new QuireEngineError("invalid-argument", `page ${p} is out of range (0..${total - 1})`);
+        }
+      }
+    }
+    return pages.map((page) => ({ page, ...this.render(page, dpi) }));
+  }
+
+  /**
    * Render 0-based `page` at `dpi` (default 150) without copying the pixels out of WASM memory.
    *
    * `data` is a `Uint8ClampedArray` VIEW over the module's linear memory, backed by a buffer the

@@ -244,6 +244,32 @@ describe("EngineWorkerClient + worker.js RPC E2E", () => {
       client.terminate();
     }
   });
+  it("renderAll renders several pages in one round trip and transfers the buffers", async () => {
+    const client = new EngineWorkerClient();
+    try {
+      const merged = await client.merge([await client.createBlank(400, 300), await client.createBlank(200, 100)]);
+      const doc = await client.open(merged);
+      const all = await doc.renderAll(72);
+      assert.deepEqual(
+        all.map(({ page, width, height }) => ({ page, width, height })),
+        [
+          { page: 0, width: 400, height: 300 },
+          { page: 1, width: 200, height: 100 },
+        ],
+      );
+      const one = await doc.render(1, 72);
+      assert.ok(Buffer.from(all[1].data).equals(Buffer.from(one.data)));
+      assert.deepEqual((await doc.renderAll(72, { pages: [1] })).map((p) => p.page), [1]);
+      await assert.rejects(
+        () => doc.renderAll(72, { pages: [5] }),
+        (err) => err instanceof QuireEngineError && err.code === "invalid-argument",
+      );
+      await doc.free();
+    } finally {
+      client.terminate();
+    }
+  });
+
   it("draws paths, text and images through Worker RPC", async () => {
     const client = new EngineWorkerClient();
     try {

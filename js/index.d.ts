@@ -80,6 +80,17 @@ export interface RenderedPage {
   data: Uint8Array;
 }
 
+/** One page of a `renderAll` result. */
+export interface RenderedPageAt extends RenderedPage {
+  /** 0-based index of the page these pixels show. */
+  page: number;
+}
+
+export interface RenderAllOptions {
+  /** 0-based pages to render, in this order (repeats allowed). Default: every page. */
+  pages?: number[];
+}
+
 /**
  * Result of `renderView`: `data` is a view over WASM linear memory, valid only until the next call
  * into the engine (the next render on the same document overwrites it; anything that grows WASM
@@ -324,6 +335,11 @@ export declare class EngineDocument {
   readonly pageCount: number;
   pageSize(page: number): PageSize;
   render(page: number, dpi?: number): RenderedPage;
+  /**
+   * Render every page (or the 0-based `pages`, in the order given) to caller-owned RGBA8 buffers.
+   * All bitmaps are held at once; call `render` in a loop for long documents.
+   */
+  renderAll(dpi?: number, options?: RenderAllOptions): RenderedPageAt[];
   /** Zero-copy render: `data` is a view into WASM memory, valid only until the next engine call. */
   renderView(page: number, dpi?: number): RenderedView;
   /** Render into a caller-owned, reusable buffer of at least `width * height * 4` bytes (see `renderSize`). */

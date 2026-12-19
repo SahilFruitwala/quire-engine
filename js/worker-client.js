@@ -75,6 +75,7 @@ export class EngineWorkerClient {
       pageCount,
       pageSize: (page) => this.#call("pageSize", docId, { page }),
       render: (page, dpi = 150) => this.#call("render", docId, { page, dpi }),
+      renderAll: (dpi = 150, options) => this.#call("renderAll", docId, { dpi, options }),
       renderInto: (page, dpi, out) =>
         renderIntoWorker((...args) => this.#call(...args), docId, page, dpi ?? 150, out),
       text: (page) => this.#call("text", docId, { page }),

@@ -52,6 +52,11 @@ self.addEventListener("message", async (event) => {
         self.postMessage({ id, ok: true, result: rendered }, [rendered.data.buffer]);
         break;
       }
+      case "renderAll": {
+        const pages = requireDoc(docId).renderAll(payload.dpi, payload.options);
+        self.postMessage({ id, ok: true, result: pages }, pages.map((p) => p.data.buffer));
+        break;
+      }
       case "renderInto": {
         // `payload.buffer` was transferred in; render into it and transfer it straight back.
         const { buffer, byteOffset, byteLength, page, dpi } = payload;

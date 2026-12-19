@@ -599,6 +599,39 @@ describe("quire-engine WASM E2E", () => {
       [1, 150],
     ];
 
+    it("renderAll renders every page, or the given pages, exactly as render does", () => {
+      const doc = renderTestDoc();
+      try {
+        const all = doc.renderAll(72);
+        assert.deepEqual(all.map((p) => p.page), [0, 1]);
+        for (const p of all) {
+          const one = doc.render(p.page, 72);
+          assert.equal(p.width, one.width);
+          assert.equal(p.height, one.height);
+          assert.ok(Buffer.from(p.data).equals(Buffer.from(one.data)), `page ${p.page}`);
+        }
+        assert.notEqual(all[0].data.buffer, all[1].data.buffer, "each page owns its buffer");
+
+        const picked = doc.renderAll(36, { pages: [1, 0, 1] });
+        assert.deepEqual(picked.map((p) => p.page), [1, 0, 1]);
+        assert.ok(Buffer.from(picked[0].data).equals(Buffer.from(picked[2].data)));
+        assert.deepEqual(doc.renderAll(72, { pages: [] }), []);
+
+        const sizes = doc.renderAll().map(({ width, height }) => ({ width, height }));
+        assert.deepEqual(sizes, [doc.renderSize(0), doc.renderSize(1)], "dpi defaults to 150");
+
+        for (const pages of [[2], [-1], [0.5], ["0"], 1]) {
+          assert.throws(
+            () => doc.renderAll(72, { pages }),
+            (err) => err instanceof QuireEngineError && err.code === "invalid-argument",
+            JSON.stringify(pages),
+          );
+        }
+      } finally {
+        doc.free();
+      }
+    });
+
     it("renderView matches render byte for byte and reports the same size", () => {
       const doc = renderTestDoc();
       try {

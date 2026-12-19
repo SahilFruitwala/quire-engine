@@ -150,6 +150,7 @@ const pdf = fromImages([jpegBytes, pngBytes], {
 | `pageCount` | Number of pages. |
 | `pageSize(page)` | `{ width, height }` in points, upright (accounts for `/CropBox`, `/Rotate`, `/UserUnit`). |
 | `render(page, dpi = 150)` | `{ width, height, data }`, RGBA8 on an opaque white background (alpha is always 255, so straight and premultiplied are identical). `data` is a new `Uint8Array` you own. Output is capped at 16384 px per axis. |
+| `renderAll(dpi = 150, { pages? })` | `[{ page, width, height, data }]`: every page in order, or the 0-based `pages` given (any order, repeats allowed), each rendered as `render` does. The page list is checked before anything is drawn. Every bitmap is held at once (8.4 MB for a Letter page at 150 dpi), so loop over `render` for long documents. In the worker client it is one round trip and every buffer is transferred. |
 | `renderView(page, dpi = 150)` | `{ width, height, data }` with no copy: `data` is a `Uint8ClampedArray` view into WASM memory over a buffer the document reuses. See "Rendering without copies". |
 | `renderInto(page, dpi, out)` | Renders into your own reusable buffer (`Uint8Array`, `Uint8ClampedArray` such as `ImageData.data`, or `ArrayBuffer`) of at least `width * height * 4` bytes; returns `{ width, height, data }` where `data` views the first `width * height * 4` bytes of `out`. Throws `invalid-argument` before drawing if `out` is too small. |
 | `renderSize(page, dpi = 150)` | `{ width, height }` in pixels that the render methods produce, so you can size `out` first. |
