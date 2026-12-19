@@ -9,7 +9,7 @@ use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, Rect};
 
 use crate::fonts::FontEmbedder;
 use crate::forms::{
-    add_page_xobjects, append_content_stream, escape_pdf_literal, pdf_rect_to_upright,
+    add_page_xobjects, append_content_stream, escape_pdf_literal, q_balance, pdf_rect_to_upright,
 };
 use crate::ops::{
     SaveOptions, build_page_id_map, collect_named_dests, decode_pdf_text, encode_pdf_text,
@@ -361,7 +361,7 @@ pub fn stamp_text(
             };
             let ops = text_stamp_ops(stamp, &cm, &shown, "QStampHelv", gs_name);
             let stream_id = builder.add_flate_stream(Vec::new(), ops.as_bytes());
-            append_content_stream(&mut builder, pid, stream_id);
+            append_content_stream(&mut builder, pid, stream_id, q_balance(page));
             add_page_font(&mut builder, pid, b"QStampHelv", stamp_font_id);
         }
         page_ids.push(pid);
@@ -412,7 +412,7 @@ pub fn stamp_image(
             let cm = page_stamp_cm(page, stamp.x, stamp.y, stamp.h);
             let ops = image_stamp_ops(stamp.w, stamp.h, &cm, "QStampImg");
             let stream_id = builder.add_flate_stream(Vec::new(), ops.as_bytes());
-            append_content_stream(&mut builder, pid, stream_id);
+            append_content_stream(&mut builder, pid, stream_id, q_balance(page));
             add_page_xobjects(
                 &mut builder,
                 pid,

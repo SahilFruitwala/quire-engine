@@ -16,7 +16,7 @@ use crate::annots::{
     text_stamp_ops, validate_image_size, validate_text_stamp,
 };
 use crate::fonts::FontEmbedder;
-use crate::forms::{append_content_stream_closing, escape_pdf_literal};
+use crate::forms::{append_content_stream, escape_pdf_literal, q_balance};
 use crate::ops::{SaveOptions, finalize_single_doc, graft_page, read_metadata};
 use crate::writer::{PdfBuilder, PdfObj};
 use crate::{Document, EngineError};
@@ -343,24 +343,6 @@ fn path_ops(item: &PathItem, cm: &[f64; 6], gs_name: Option<&str>) -> String {
     out
 }
 
-/// How many `q` operators the page's original content leaves open at its end.
-///
-/// Wrapping the content in a single `q ... Q` is not enough when it ends with more than one
-/// unclosed `q` (the single `Q` then only pops the innermost one and the content's CTM/clip stays
-/// in effect for whatever is appended).
-fn unbalanced_q(page: &hayro::hayro_syntax::page::Page<'_>) -> usize {
-    let mut depth = 0usize;
-    let mut ops = page.operations();
-    while let Some(instr) = ops.next() {
-        match instr.operator.as_ref() {
-            b"q" => depth += 1,
-            b"Q" => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    depth
-}
-
 type ResourceEntries = Vec<(Vec<u8>, PdfObj)>;
 
 /// Resource names for one category (`ExtGState`, `Font`, `XObject`) of one page. New names never
@@ -627,7 +609,7 @@ pub fn draw(doc: &Document, items: &[DrawItem], opts: SaveOptions) -> Result<Vec
             }
 
             let stream_id = builder.add_flate_stream(Vec::new(), content.as_bytes());
-            append_content_stream_closing(&mut builder, pid, stream_id, unbalanced_q(page));
+            append_content_stream(&mut builder, pid, stream_id, q_balance(page));
             merge_page_resources(
                 &mut builder,
                 pid,

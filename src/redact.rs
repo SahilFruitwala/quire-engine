@@ -28,7 +28,7 @@ use hayro::hayro_interpret::{
 };
 use hayro::kurbo::{Affine, BezPath, Point, Rect};
 
-use crate::forms::pdf_rect_to_upright;
+use crate::forms::{pdf_rect_to_upright, q_balance, q_wrap};
 use crate::ops::{
     SaveOptions, finalize_single_doc, graft_page, read_metadata, upright_rect_to_pdf_box,
 };
@@ -581,9 +581,11 @@ fn rewrite_redacted_content<'a>(
         );
     }
 
-    // Isolate original content in q ... Q so any leftover CTM/clip does not affect the overlay.
+    // Isolate original content so any leftover CTM/clip, even from unbalanced q/Q, does not
+    // affect the overlay.
+    let (opening, closing) = q_wrap(q_balance(page));
     let mut out = Vec::with_capacity(4096);
-    out.extend_from_slice(b"q\n");
+    out.extend_from_slice(&opening);
     let mut scope = XScope::default();
     {
         let mut cx = RewriteCx {
@@ -611,7 +613,7 @@ fn rewrite_redacted_content<'a>(
             0,
         );
     }
-    out.extend_from_slice(b"\nQ\n");
+    out.extend_from_slice(&closing);
 
     let (xobject_edits, prop_edits) = scope.finish();
     if !xobject_edits.0.is_empty()

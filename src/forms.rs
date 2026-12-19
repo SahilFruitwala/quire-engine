@@ -294,14 +294,17 @@ pub fn fill_form(
 
     if flatten {
         // Bake every widget annotation's /AP /N onto its page content stream, then drop widgets & /AcroForm.
-        let page_ids: Vec<u32> = pdf
+        let pages: Vec<(u32, QBalance)> = pdf
             .pages()
             .iter()
-            .filter_map(|p| p.raw().obj_id().and_then(|oid| id_map.get(&oid).copied()))
+            .filter_map(|p| {
+                let pid = p.raw().obj_id().and_then(|oid| id_map.get(&oid).copied())?;
+                Some((pid, q_balance(p)))
+            })
             .collect();
 
-        for pid in page_ids {
-            flatten_page_widgets(&mut builder, pid);
+        for (pid, balance) in pages {
+            flatten_page_widgets(&mut builder, pid, balance);
         }
         if let Some(root) = builder.get_mut(root_id) {
             root.dict_remove(b"AcroForm");
@@ -576,7 +579,7 @@ fn build_checkbox_appearance(builder: &mut PdfBuilder, w: f64, h: f64, checked: 
     )
 }
 
-fn flatten_page_widgets(builder: &mut PdfBuilder, page_id: u32) {
+fn flatten_page_widgets(builder: &mut PdfBuilder, page_id: u32, balance: QBalance) {
     let Some(page) = builder.get(page_id).cloned() else {
         return;
     };
@@ -655,7 +658,7 @@ fn flatten_page_widgets(builder: &mut PdfBuilder, page_id: u32) {
 
     if !draw_ops.is_empty() {
         let overlay_id = builder.add_flate_stream(Vec::new(), draw_ops.as_bytes());
-        append_content_stream(builder, page_id, overlay_id);
+        append_content_stream(builder, page_id, overlay_id, balance);
         add_page_xobjects(builder, page_id, xobj_entries);
     }
 
@@ -668,20 +671,58 @@ fn flatten_page_widgets(builder: &mut PdfBuilder, page_id: u32) {
     }
 }
 
-pub(crate) fn append_content_stream(builder: &mut PdfBuilder, page_id: u32, stream_id: u32) {
-    append_content_stream_closing(builder, page_id, stream_id, 0);
+/// How the `q`/`Q` operators of a page's original content nest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct QBalance {
+    /// Most `Q` operators seen without a matching earlier `q` (popping below the start depth).
+    pub underflow: usize,
+    /// `q` operators still open at the end (counting from the lowest depth reached).
+    pub open: usize,
 }
 
-/// Like [`append_content_stream`], but the original content is closed with `1 + unbalanced_q`
-/// `Q` operators, so content that leaves `unbalanced_q` extra `q`s open still cannot leak its
-/// graphics state (CTM, clip, colours) into the appended stream.
-pub(crate) fn append_content_stream_closing(
+/// Scans a page's content for unmatched `q`/`Q` operators.
+pub(crate) fn q_balance(page: &hayro::hayro_syntax::page::Page<'_>) -> QBalance {
+    let mut depth: isize = 0;
+    let mut lowest: isize = 0;
+    let mut ops = page.operations();
+    while let Some(instr) = ops.next() {
+        match instr.operator.as_ref() {
+            b"q" => depth += 1,
+            b"Q" => {
+                depth -= 1;
+                lowest = lowest.min(depth);
+            }
+            _ => {}
+        }
+    }
+    QBalance {
+        underflow: lowest.unsigned_abs(),
+        open: (depth - lowest).unsigned_abs(),
+    }
+}
+
+/// The operators that wrap a page's original content so none of its graphics state (CTM, clip,
+/// colours) can leak into anything appended after it, however unbalanced its `q`/`Q` are.
+///
+/// One `q` per excess `Q` is opened first, so those `Q`s pop a save of ours instead of
+/// underflowing (where a later `cm` would change the base state); then enough `Q`s close
+/// every level the content left open plus our own.
+pub(crate) fn q_wrap(balance: QBalance) -> (Vec<u8>, Vec<u8>) {
+    (
+        b"q\n".repeat(1 + balance.underflow),
+        b"\nQ\n".repeat(1 + balance.open),
+    )
+}
+
+/// Appends `stream_id` to the page's content, isolating the original content as [`q_wrap`]
+/// describes. `balance` must come from [`q_balance`] on the page's original content.
+pub(crate) fn append_content_stream(
     builder: &mut PdfBuilder,
     page_id: u32,
     stream_id: u32,
-    unbalanced_q: usize,
+    balance: QBalance,
 ) {
-    let closing = b"\nQ\n".repeat(1 + unbalanced_q);
+    let (opening, closing) = q_wrap(balance);
     let existing = builder
         .get(page_id)
         .and_then(|p| p.dict_get(b"Contents"))
@@ -691,7 +732,7 @@ pub(crate) fn append_content_stream_closing(
         Some(PdfObj::Ref(r)) => {
             let q_open = builder.add(PdfObj::Stream {
                 dict: Vec::new(),
-                data: b"q\n".to_vec(),
+                data: opening.clone(),
             });
             let q_close = builder.add(PdfObj::Stream {
                 dict: Vec::new(),
@@ -710,7 +751,7 @@ pub(crate) fn append_content_stream_closing(
         Some(PdfObj::Array(arr)) => {
             let q_open = builder.add(PdfObj::Stream {
                 dict: Vec::new(),
-                data: b"q\n".to_vec(),
+                data: opening.clone(),
             });
             let q_close = builder.add(PdfObj::Stream {
                 dict: Vec::new(),
