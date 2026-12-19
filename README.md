@@ -122,6 +122,26 @@ Types live in `js/index.d.ts` (shipped as `pkg/index.d.ts`). In the worker clien
 | `open(data, { password? })` | Returns an `EngineDocument`. Accepts `Uint8Array` or `ArrayBuffer`. |
 | `merge(inputs, options?)` | Each input is bytes or `{ data, password?, pages? }` (0-based page selection and order). Merging, splitting, extracting and reordering all use this path. |
 | `createBlank(width?, height?)` | A one-page blank PDF. |
+| `fromImages(images, options?)` | One page per image, in order. Images are `Uint8Array` or `ArrayBuffer` (JPEG, PNG, BMP, GIF; detected by signature). See [Images to PDF](#images-to-pdf). |
+
+### Images to PDF
+
+```js
+const pdf = fromImages([jpegBytes, pngBytes], {
+  pageSize: "a4",   // "image" (default) | "a4" | "a3" | "a5" | "letter" | "legal" | [width, height] in points
+  margin: 18,       // points on every side, default 0
+  dpi: 96,          // for images without their own resolution, default 96
+  compress: false,  // SaveOptions
+});
+```
+
+- `pageSize: "image"`: each page is the image's pixel size at its own resolution (JFIF density, PNG `pHYs`, BMP) or `dpi`, plus `margin` on every side. A page side over 14,400 pt scales the whole page down uniformly.
+- A paper name or `[width, height]`: the page is turned to match each image (landscape for a landscape image, portrait for portrait; a square image keeps the orientation you gave), and the image is scaled up or down to fit inside the margins, centred, keeping its aspect ratio. Paper sizes: A4 595.28x841.89, A3 841.89x1190.55, A5 419.53x595.28, Letter 612x792, Legal 612x1008 (points).
+- JPEG (baseline, extended and progressive; 8-bit gray, RGB or CMYK) is embedded byte for byte as `/DCTDecode`; Adobe CMYK JPEGs get the `/Decode` inversion they need. Lossless, hierarchical, arithmetic-coded and 12-bit JPEGs are `unsupported`.
+- PNG gray, RGB and palette images (any bit depth, `tRNS` colour keys included) keep their compressed data; interlaced PNGs and PNGs with an alpha channel or palette transparency are decoded to 8-bit with a soft mask when something is see-through. Corrupt or truncated PNGs fail up front.
+- BMP (uncompressed 8-bit palette, 24-bit, 32-bit) and the first frame of a GIF are decoded. TIFF, WebP, HEIC and anything unrecognised is `unsupported`.
+- EXIF orientation (JPEG `APP1`, PNG `eXIf`) is applied by the placement matrix, never by re-encoding; the page has the displayed size.
+- Errors about one image start with `image N:` (0-based). An empty list, a negative margin, `dpi <= 0`, a non-finite or non-positive page size and margins that leave no room are `invalid-argument`.
 
 ### Reading
 
@@ -281,6 +301,7 @@ Failures throw `QuireEngineError` with a stable `code` (also set on errors comin
 | `page-out-of-range` | A page index is outside `0..pageCount`. |
 | `invalid-argument` | A parameter is invalid (for example `dpi <= 0`, an oversized render, opacity outside `0..1`). |
 | `invalid-font` | The supplied font is not a usable TrueType (`glyf`) font. |
+| `unsupported` | A well-formed input uses a format or feature that is not supported (for example a TIFF passed to `fromImages`). |
 | `freed` | The document was already freed. |
 | `not-initialized` | `open`/`merge` was called before `await init()`. |
 | `internal` | Anything else. |
@@ -315,7 +336,7 @@ fn main() -> Result<(), EngineError> {
 }
 ```
 
-Other methods follow the same shape: `save`, `save_with_images`, `save_to_target`, `encrypt`, `Document::merge`, `rotate_pages`, `crop_page`, `insert_blank_page`, `set_metadata`, `set_outline`, `form_fields`, `fill_form`, `fill_form_with_font`, `annotations`, `add_annotations`, `add_annotations_with_font`, `delete_annotation`, `stamp_text`, `stamp_text_with_font`, `stamp_image`, `redact`, `redact_with`, `page_labels`, `page_label`, `set_page_labels`, `attachments`, `attachment_bytes`, `add_attachment`, `remove_attachment`, `signatures`. Errors are `EngineError` values; `EngineError::code()` returns the same stable strings as the table above. The WASM bindings are compiled only for `wasm32` targets.
+Other methods follow the same shape: `save`, `save_with_images`, `save_to_target`, `encrypt`, `Document::merge`, `Document::from_images` (also `images_to_pdf`, with `ImagesOptions`), `rotate_pages`, `crop_page`, `insert_blank_page`, `set_metadata`, `set_outline`, `form_fields`, `fill_form`, `fill_form_with_font`, `annotations`, `add_annotations`, `add_annotations_with_font`, `delete_annotation`, `stamp_text`, `stamp_text_with_font`, `stamp_image`, `redact`, `redact_with`, `page_labels`, `page_label`, `set_page_labels`, `attachments`, `attachment_bytes`, `add_attachment`, `remove_attachment`, `signatures`. Errors are `EngineError` values; `EngineError::code()` returns the same stable strings as the table above. The WASM bindings are compiled only for `wasm32` targets.
 
 ## Testing
 

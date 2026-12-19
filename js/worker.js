@@ -1,4 +1,4 @@
-import { createBlank, init, merge, open } from "./index.js";
+import { createBlank, fromImages, init, merge, open } from "./index.js";
 
 const docs = new Map();
 let nextDocId = 1;
@@ -33,6 +33,10 @@ self.addEventListener("message", async (event) => {
       }
       case "merge": {
         replyBytes(id, merge(payload.inputs, payload.options));
+        break;
+      }
+      case "fromImages": {
+        replyBytes(id, fromImages(payload.images, payload.options));
         break;
       }
       case "createBlank": {

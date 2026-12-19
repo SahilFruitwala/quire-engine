@@ -6,6 +6,7 @@ import type {
   EncryptOptions,
   FillFormOptions,
   FormField,
+  FromImagesOptions,
   ImageStamp,
   MergeInput,
   Metadata,
@@ -88,5 +89,6 @@ export declare class EngineWorkerClient {
   open(data: Uint8Array | ArrayBuffer, options?: OpenOptions): Promise<WorkerDocumentHandle>;
   merge(inputs: MergeInput[], options?: SaveOptions): Promise<Uint8Array>;
   createBlank(width?: number, height?: number): Promise<Uint8Array>;
+  fromImages(images: Array<Uint8Array | ArrayBuffer>, options?: FromImagesOptions): Promise<Uint8Array>;
   terminate(): void;
 }

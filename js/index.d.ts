@@ -5,6 +5,7 @@ export type EngineErrorCode =
   | "page-out-of-range"
   | "invalid-argument"
   | "invalid-font"
+  | "unsupported"
   | "freed"
   | "not-initialized"
   | "internal";
@@ -297,6 +298,23 @@ export interface SignatureInfo {
   contentsLen: number;
 }
 
+/** Options for `fromImages`. */
+export interface FromImagesOptions {
+  /**
+   * `"image"` (default): each page is the image's size (at its own resolution, else `dpi`) plus
+   * `margin` on every side; a side over 14,400 pt scales the whole page down. A paper name or
+   * `[width, height]` in points: the page is turned to match each image's orientation and the
+   * image is scaled to fit inside `margin`, centred.
+   */
+  pageSize?: "image" | "a4" | "a3" | "a5" | "letter" | "legal" | [number, number];
+  /** Blank border on every side, in points. Default 0. */
+  margin?: number;
+  /** Resolution assumed for images without their own (JFIF density, PNG `pHYs`), in pixels per inch. Default 96. */
+  dpi?: number;
+  /** Lossless Flate compression of unfiltered streams. */
+  compress?: boolean;
+}
+
 export type MergeInput =
   | Uint8Array
   | ArrayBuffer
@@ -373,3 +391,4 @@ export declare function init(input?: RequestInfo | URL | Response | BufferSource
 export declare function open(data: Uint8Array | ArrayBuffer, options?: OpenOptions): EngineDocument;
 export declare function merge(inputs: MergeInput[], options?: SaveOptions): Uint8Array;
 export declare function createBlank(width?: number, height?: number): Uint8Array;
+export declare function fromImages(images: Array<Uint8Array | ArrayBuffer>, options?: FromImagesOptions): Uint8Array;

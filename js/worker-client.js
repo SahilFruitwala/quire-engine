@@ -158,6 +158,13 @@ export class EngineWorkerClient {
     return this.#call("merge", null, { inputs, options });
   }
 
+  fromImages(images, options) {
+    // Copy each image into an exact-length buffer so a view never drags its whole backing
+    // buffer through postMessage; the caller keeps its own bytes.
+    const sent = Array.isArray(images) ? images.map(cloneFont) : images;
+    return this.#call("fromImages", null, { images: sent, options });
+  }
+
   createBlank(width = 612, height = 792) {
     return this.#call("createBlank", null, { width, height });
   }

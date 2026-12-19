@@ -60,7 +60,7 @@ globalThis.Worker = ShimWorker;
 
 const { EngineWorkerClient } = await import("../pkg/worker-client.js");
 const { QuireEngineError } = await import("../pkg/index.js");
-const { containsText, photoPdf } = await import("./image-pdf.mjs");
+const { containsText, photoPdf, solidPng } = await import("./image-pdf.mjs");
 
 const DEJAVU = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 const UNICODE_SAMPLE = "Héllo Привет Ωμέγα";
@@ -270,6 +270,38 @@ describe("EngineWorkerClient + worker.js RPC E2E", () => {
       await assert.rejects(
         () => doc.draw([]),
         (err) => err instanceof QuireEngineError && err.code === "invalid-argument",
+      );
+    } finally {
+      client.terminate();
+    }
+  });
+  it("runs fromImages via Worker RPC and returns transferred bytes", async () => {
+    const client = new EngineWorkerClient();
+    try {
+      const pngs = [solidPng(144, 72), solidPng(72, 144, [0, 255, 0])];
+      const before = pngs.map((p) => p.byteLength);
+      const pdf = await client.fromImages(pngs, { dpi: 72 });
+      assert.ok(pdf instanceof Uint8Array && pdf.length > 50);
+      // Inputs are copied, not detached.
+      assert.deepEqual(pngs.map((p) => p.byteLength), before);
+      const doc = await client.open(pdf);
+      assert.equal(doc.pageCount, 2);
+      assert.deepEqual(await doc.pageSize(0), { width: 144, height: 72 });
+      assert.deepEqual(await doc.pageSize(1), { width: 72, height: 144 });
+      await doc.free();
+
+      const a4 = await client.open(await client.fromImages([pngs[0].buffer.slice(0)], { pageSize: "a4" }));
+      const { width, height } = await a4.pageSize(0);
+      assert.ok(Math.abs(width - 841.89) < 0.02 && Math.abs(height - 595.28) < 0.02);
+      await a4.free();
+
+      await assert.rejects(
+        () => client.fromImages([]),
+        (err) => err instanceof QuireEngineError && err.code === "invalid-argument",
+      );
+      await assert.rejects(
+        () => client.fromImages([pngs[0], Uint8Array.of(1, 2, 3, 4)]),
+        (err) => err instanceof QuireEngineError && err.code === "unsupported" && /image 1:/.test(err.message),
       );
     } finally {
       client.terminate();

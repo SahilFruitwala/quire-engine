@@ -1,4 +1,4 @@
-import initWasm, { WasmDocument, WasmMerger, createBlankPdf, wasmMemory } from "./quire_engine.js";
+import initWasm, { WasmDocument, WasmImageList, WasmMerger, createBlankPdf, wasmMemory } from "./quire_engine.js";
 
 let initialized = false;
 let initPromise = null;
@@ -798,5 +798,72 @@ export function createBlank(width = 612, height = 792) {
     return createBlankPdf(width, height);
   } catch (err) {
     throw wrapWasmError(err);
+  }
+}
+
+const PAPER_SIZES = new Set(["a4", "a3", "a5", "letter", "legal"]);
+
+/**
+ * Build a PDF with one page per image, in order. JPEG and PNG (plus BMP and GIF) are detected
+ * by their signature; JPEGs are embedded without re-encoding. EXIF orientation is applied.
+ * @param {Array<Uint8Array | ArrayBuffer>} images
+ * @param {{ pageSize?: "image" | "a4" | "a3" | "a5" | "letter" | "legal" | [number, number], margin?: number, dpi?: number, compress?: boolean }} [options]
+ *   `pageSize` defaults to `"image"` (the image's own size at its resolution, or `dpi`). A paper
+ *   size or `[width, height]` in points is turned to match each image and the image is fitted
+ *   inside `margin` (points, default 0). `dpi` (default 96) applies to images without a resolution.
+ * @returns {Uint8Array}
+ */
+export function fromImages(images, options) {
+  if (!initialized) {
+    throw new QuireEngineError("not-initialized", "quire-engine is not initialized; call await init() first");
+  }
+  if (!Array.isArray(images)) {
+    throw new QuireEngineError("invalid-argument", "images must be an array");
+  }
+  if (images.length === 0) {
+    throw new QuireEngineError("invalid-argument", "at least one image is required");
+  }
+  const opts = options ?? {};
+  let pageSize = "image";
+  let width = 0;
+  let height = 0;
+  if (opts.pageSize !== undefined && opts.pageSize !== null) {
+    if (typeof opts.pageSize === "string") {
+      pageSize = opts.pageSize.toLowerCase();
+      if (pageSize !== "image" && !PAPER_SIZES.has(pageSize)) {
+        throw new QuireEngineError("invalid-argument", `unknown page size "${opts.pageSize}"`);
+      }
+    } else if (
+      Array.isArray(opts.pageSize) &&
+      opts.pageSize.length === 2 &&
+      opts.pageSize.every((n) => typeof n === "number")
+    ) {
+      pageSize = "custom";
+      [width, height] = opts.pageSize;
+    } else {
+      throw new QuireEngineError(
+        "invalid-argument",
+        'pageSize must be "image", a paper name or [width, height]',
+      );
+    }
+  }
+  const number = (value, fallback, name) => {
+    if (value === undefined || value === null) return fallback;
+    if (typeof value !== "number") {
+      throw new QuireEngineError("invalid-argument", `${name} must be a number`);
+    }
+    return value;
+  };
+  const margin = number(opts.margin, 0, "margin");
+  const dpi = number(opts.dpi, 96, "dpi");
+
+  const list = new WasmImageList();
+  try {
+    for (const image of images) list.add(toBytes(image));
+    return list.finish(pageSize, width, height, margin, dpi, Boolean(opts.compress));
+  } catch (err) {
+    throw wrapWasmError(err);
+  } finally {
+    list.free();
   }
 }
