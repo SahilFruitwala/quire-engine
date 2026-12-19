@@ -9,7 +9,7 @@ use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, Rect};
 
 use crate::fonts::FontEmbedder;
 use crate::forms::{
-    add_page_xobjects, append_content_stream, escape_pdf_literal, q_balance, pdf_rect_to_upright,
+    add_page_xobjects, append_content_stream, escape_pdf_literal, pdf_rect_to_upright, q_balance,
 };
 use crate::ops::{
     SaveOptions, build_page_id_map, collect_named_dests, decode_pdf_text, encode_pdf_text,
