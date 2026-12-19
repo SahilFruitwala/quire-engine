@@ -182,6 +182,58 @@ export interface ImageStamp {
   h: number;
 }
 
+/** One path command in upright, top-left-origin page points (Y grows downward). */
+export type PathOp =
+  | ["M", x: number, y: number]
+  | ["L", x: number, y: number]
+  | ["C", x1: number, y1: number, x2: number, y2: number, x: number, y: number]
+  | ["Z"]
+  /** Rectangle with top-left corner `(x, y)`, as one closed subpath. */
+  | ["rect", x: number, y: number, w: number, h: number]
+  /** Ellipse inscribed in the bounding box `(x, y, w, h)`, as four closed Bezier curves. */
+  | ["ellipse", x: number, y: number, w: number, h: number];
+
+/** A stroked and/or filled path. At least one of `fill` or `stroke` (with `width > 0`) is required. */
+export interface DrawPath {
+  kind: "path";
+  /** 0-based page index. */
+  page: number;
+  /** Must be non-empty and start with `"M"`, `"rect"` or `"ellipse"`. */
+  ops: PathOp[];
+  /** Stroke colour, RGB components in `0..=1`. */
+  stroke?: [number, number, number];
+  /** Fill colour, RGB components in `0..=1`. */
+  fill?: [number, number, number];
+  /** Stroke width in points (default `1`). Must be `>= 0`. */
+  width?: number;
+  cap?: "butt" | "round" | "square";
+  join?: "miter" | "round" | "bevel";
+  /** Opacity of stroke and fill, `0..=1` (default `1`). */
+  opacity?: number;
+  /** `"multiply"` darkens what is underneath, like a highlighter (default `"normal"`). */
+  blend?: "normal" | "multiply";
+  /** Fill rule (default `"nonzero"`). */
+  fillRule?: "nonzero" | "evenodd";
+}
+
+/** Text drawn exactly like `stampText` at the same `x`, `y`, `size`. */
+export interface DrawText extends TextStamp {
+  kind: "text";
+  page: number;
+}
+
+/** An image drawn exactly like `stampImage` into the upright box `[x, y, w, h]`. */
+export interface DrawImage extends ImageStamp {
+  kind: "image";
+  page: number;
+}
+
+/**
+ * One item for `EngineDocument.draw`. Coordinates are upright page points with a top-left origin,
+ * the same as `stampText` and `stampImage`, so rotated pages and crop boxes need no special handling.
+ */
+export type DrawItem = DrawPath | DrawText | DrawImage;
+
 export interface PageRedaction {
   page: number;
   rects: Array<[number, number, number, number]>;
@@ -294,6 +346,15 @@ export declare class EngineDocument {
   deleteAnnotation(page: number, annotIndex: number, options?: SaveOptions): Uint8Array;
   stampText(page: number, stamp: TextStamp, options?: SaveOptions): Uint8Array;
   stampImage(page: number, stamp: ImageStamp, options?: SaveOptions): Uint8Array;
+  /**
+   * Draw many items (paths, text, images) onto many pages and save once. Items on one page are
+   * painted in array order; each touched page gets one content stream appended, and its original
+   * content is isolated in `q ... Q` so its graphics state cannot affect the overlay. Identical
+   * image bytes are embedded once. Throws `"invalid-argument"` for an empty list, non-finite
+   * numbers, a negative `width`, `opacity` outside `0..=1`, malformed `ops` or a path with
+   * nothing to paint, and `"page-out-of-range"` for a bad page.
+   */
+  draw(items: DrawItem[], options?: SaveOptions): Uint8Array;
   redact(redactions: PageRedaction[], options?: RedactOptions): Uint8Array;
   pageLabels(): Array<{ page: number; style: PageLabelStyle; prefix: string | null; start: number }>;
   pageLabel(page: number): string;

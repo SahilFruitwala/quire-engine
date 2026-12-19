@@ -895,4 +895,153 @@ describe("render size", () => {
     assert.deepEqual([into.width, into.height, into.data.length], [1275, 1650, out.length]);
     doc.free();
   });
+  describe("draw", () => {
+    const RED_PNG = Uint8Array.from(
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+        "base64",
+      ),
+    );
+
+    /** RGB at upright pixel (x, y) of `page` rendered at 72 dpi. */
+    function pixel(doc, page, x, y) {
+      const { width, data } = doc.render(page, 72);
+      const i = (y * width + x) * 4;
+      return [data[i], data[i + 1], data[i + 2]];
+    }
+    function assertPixel(doc, page, x, y, want, tol = 6) {
+      const got = pixel(doc, page, x, y);
+      assert.ok(
+        got.every((c, k) => Math.abs(c - want[k]) <= tol),
+        `pixel (${x},${y}) page ${page}: got ${got}, want ${want}`,
+      );
+    }
+    const WHITE = [255, 255, 255];
+
+    it("draws shapes, arrow, highlight, step circle, text and image across pages in one save", () => {
+      const two = merge([createBlank(400, 300), createBlank(400, 300)]);
+      const doc = open(two);
+      let out;
+      try {
+        out = doc.draw([
+          { page: 0, kind: "path", ops: [["rect", 20, 20, 60, 40]], fill: [1, 0, 0] },
+          { page: 0, kind: "path", ops: [["rect", 120, 20, 60, 40]], stroke: [0, 0, 1], width: 6 },
+          { page: 0, kind: "path", ops: [["ellipse", 220, 20, 80, 80]], fill: [0, 0.6, 0], stroke: [0, 0, 0] },
+          // arrow: shaft + head
+          {
+            page: 0,
+            kind: "path",
+            ops: [["M", 20, 200], ["L", 120, 200], ["M", 100, 190], ["L", 120, 200], ["L", 100, 210]],
+            stroke: [0, 0, 0],
+            width: 4,
+            cap: "round",
+            join: "round",
+          },
+          // highlight over text
+          { page: 0, kind: "text", text: "HIGHLIGHT ME", x: 20, y: 250, size: 30 },
+          {
+            page: 0,
+            kind: "path",
+            ops: [["rect", 20, 250, 200, 36]],
+            fill: [1, 1, 0],
+            blend: "multiply",
+            opacity: 1,
+          },
+          // numbered step circle
+          { page: 1, kind: "path", ops: [["ellipse", 40, 40, 30, 30]], fill: [0.1, 0.3, 0.9] },
+          { page: 1, kind: "text", text: "1", x: 50, y: 46, size: 18, color: [1, 1, 1] },
+          { page: 1, kind: "image", bytes: RED_PNG, x: 100, y: 40, w: 30, h: 30 },
+          { page: 1, kind: "image", bytes: RED_PNG, x: 150, y: 40, w: 30, h: 30 },
+          { page: 1, kind: "path", ops: [["rect", 200, 40, 40, 40]], fill: [0, 0, 0], opacity: 0.5 },
+        ]);
+      } finally {
+        doc.free();
+      }
+      const result = open(out);
+      try {
+        assert.equal(result.pageCount, 2);
+        assertPixel(result, 0, 50, 40, [255, 0, 0]);
+        assertPixel(result, 0, 150, 40, WHITE); // stroke-only rect is hollow
+        assertPixel(result, 0, 122, 40, [0, 0, 255]);
+        assertPixel(result, 0, 260, 60, [0, 153, 0]);
+        assertPixel(result, 0, 222, 22, WHITE); // ellipse bbox corner
+        assertPixel(result, 0, 70, 200, [0, 0, 0]); // arrow shaft
+        assertPixel(result, 0, 25, 252, [255, 255, 0]); // highlight on white (above the glyphs)
+        assert.ok(result.search("HIGHLIGHT ME").length > 0);
+        assertPixel(result, 1, 45, 55, [26, 77, 230]);
+        assertPixel(result, 1, 115, 55, [255, 0, 0]);
+        assertPixel(result, 1, 165, 55, [255, 0, 0]);
+        assertPixel(result, 1, 220, 60, [128, 128, 128], 8);
+        assertPixel(result, 1, 60, 200, WHITE);
+        // the same image used twice is embedded once
+        assert.equal(Buffer.from(out).toString("latin1").split("/Subtype /Image").length - 1, 1);
+      } finally {
+        result.free();
+      }
+    });
+
+    it("places items like stampText/stampImage on rotated pages", () => {
+      const rotated = open(createBlank(400, 300)).rotatePages([{ page: 0, degrees: 90 }]);
+      const base = open(rotated);
+      const stamp = { text: "Same spot", x: 30, y: 40, size: 24, color: [0.8, 0.1, 0.1] };
+      const viaStamp = open(base.stampText(0, stamp));
+      const viaDraw = open(base.draw([{ kind: "text", page: 0, ...stamp }]));
+      try {
+        const a = viaStamp.render(0, 72);
+        const b = viaDraw.render(0, 72);
+        assert.ok(Buffer.from(a.data).equals(Buffer.from(b.data)));
+        const img = open(base.draw([{ kind: "path", page: 0, ops: [["rect", 20, 20, 40, 40]], fill: [1, 0, 0] }]));
+        assertPixel(img, 0, 40, 40, [255, 0, 0]);
+        assertPixel(img, 0, 70, 40, WHITE);
+        img.free();
+      } finally {
+        base.free();
+        viaStamp.free();
+        viaDraw.free();
+      }
+    });
+
+    it("embeds a Unicode font for text items", { skip: !existsSync(DEJAVU) }, () => {
+      const font = new Uint8Array(readFileSync(DEJAVU));
+      const doc = open(createBlank(400, 300));
+      const out = doc.draw([{ kind: "text", page: 0, text: UNICODE_SAMPLE, x: 20, y: 60, size: 20, font }]);
+      const result = open(out);
+      try {
+        assertUnicodeFound(result);
+      } finally {
+        doc.free();
+        result.free();
+      }
+    });
+
+    it("rejects invalid items with typed errors", () => {
+      const doc = open(createBlank(400, 300));
+      const rect = { page: 0, kind: "path", ops: [["rect", 1, 1, 5, 5]], fill: [1, 0, 0] };
+      const invalid = (items) =>
+        assert.throws(
+          () => doc.draw(items),
+          (err) => err instanceof QuireEngineError && err.code === "invalid-argument",
+        );
+      try {
+        invalid([]);
+        invalid("nope");
+        invalid([{ ...rect, ops: [] }]);
+        invalid([{ ...rect, ops: [["L", 1, 1]] }]);
+        invalid([{ ...rect, ops: [["M", 1]] }]);
+        invalid([{ ...rect, ops: [["M", Number.NaN, 1]] }]);
+        invalid([{ ...rect, width: -1 }]);
+        invalid([{ ...rect, width: Number.POSITIVE_INFINITY }]);
+        invalid([{ ...rect, opacity: 1.5 }]);
+        invalid([{ ...rect, fill: undefined }]);
+        invalid([{ ...rect, kind: "star" }]);
+        invalid([{ kind: "image", page: 0, bytes: RED_PNG, x: 0, y: 0, w: 0, h: 5 }]);
+        assert.throws(
+          () => doc.draw([{ ...rect, page: 5 }]),
+          (err) => err instanceof QuireEngineError && err.code === "page-out-of-range",
+        );
+      } finally {
+        doc.free();
+      }
+    });
+  });
 });

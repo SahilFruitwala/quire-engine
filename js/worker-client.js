@@ -115,6 +115,25 @@ export class EngineWorkerClient {
         }),
       stampImage: (page, stamp, opts) =>
         this.#call("stampImage", docId, { page, stamp, options: opts }),
+      draw: (items, opts) => {
+        // Copy each distinct image/font buffer once (structured clone keeps identity within a
+        // message), so a view never drags its whole backing buffer through postMessage.
+        const copies = new Map();
+        const copy = (data) => {
+          if (data === undefined || data === null) return data;
+          if (!copies.has(data)) copies.set(data, cloneFont(data));
+          return copies.get(data);
+        };
+        const sent = Array.isArray(items)
+          ? items.map((item) => {
+              if (!item || typeof item !== "object") return item;
+              if (item.kind === "image") return { ...item, bytes: copy(item.bytes) };
+              if (item.kind === "text" && "font" in item) return { ...item, font: copy(item.font) };
+              return item;
+            })
+          : items;
+        return this.#call("draw", docId, { items: sent, options: opts });
+      },
       redact: (redactions, opts) =>
         this.#call("redact", docId, { redactions, options: opts }),
       pageLabels: () => this.#call("pageLabels", docId, null),

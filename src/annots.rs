@@ -9,7 +9,7 @@ use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, Rect};
 
 use crate::fonts::FontEmbedder;
 use crate::forms::{
-    add_page_xobjects, append_content_stream, escape_pdf_literal, pdf_rect_to_upright,
+    add_page_xobjects, append_content_stream, escape_pdf_literal, pdf_rect_to_upright, q_balance,
 };
 use crate::ops::{
     SaveOptions, build_page_id_map, collect_named_dests, decode_pdf_text, encode_pdf_text,
@@ -198,11 +198,7 @@ pub fn add_annotations(
     let mut id_map = HashMap::new();
     let mut page_ids = Vec::with_capacity(pages.len());
 
-    let helv_id = builder.add(PdfObj::Dict(vec![
-        (b"Type".to_vec(), PdfObj::name(b"Font")),
-        (b"Subtype".to_vec(), PdfObj::name(b"Type1")),
-        (b"BaseFont".to_vec(), PdfObj::name(b"Helvetica")),
-    ]));
+    let helv_id = add_helvetica_font(&mut builder);
     let mut embedded = font
         .map(|bytes| FontEmbedder::new(&mut builder, bytes))
         .transpose()?;
@@ -329,21 +325,7 @@ pub fn stamp_text(
     font: Option<&[u8]>,
     opts: SaveOptions,
 ) -> Result<Vec<u8>, EngineError> {
-    if !stamp.size.is_finite() || stamp.size <= 0.0 {
-        return Err(EngineError::InvalidArgument(
-            "stamp text size must be finite and > 0".to_string(),
-        ));
-    }
-    if !stamp.opacity.is_finite() || !(0.0..=1.0).contains(&stamp.opacity) {
-        return Err(EngineError::InvalidArgument(
-            "stamp text opacity must be finite and in 0..=1".to_string(),
-        ));
-    }
-    if !stamp.rotation.is_finite() {
-        return Err(EngineError::InvalidArgument(
-            "stamp text rotation must be finite".to_string(),
-        ));
-    }
+    validate_text_stamp(stamp)?;
     let pdf = doc.pdf();
     let pages = pdf.pages();
     if page_index >= pages.len() {
@@ -357,11 +339,7 @@ pub fn stamp_text(
     let mut id_map = HashMap::new();
     let mut page_ids = Vec::with_capacity(pages.len());
 
-    let helv_id = builder.add(PdfObj::Dict(vec![
-        (b"Type".to_vec(), PdfObj::name(b"Font")),
-        (b"Subtype".to_vec(), PdfObj::name(b"Type1")),
-        (b"BaseFont".to_vec(), PdfObj::name(b"Helvetica")),
-    ]));
+    let helv_id = add_helvetica_font(&mut builder);
     let mut embedded = font
         .map(|bytes| FontEmbedder::new(&mut builder, bytes))
         .transpose()?;
@@ -369,49 +347,21 @@ pub fn stamp_text(
     for (idx, page) in pages.iter().enumerate() {
         let pid = graft_page(&mut builder, pdf.xref(), page, &mut id_map);
         if idx == page_index {
-            let cb = page.intersected_crop_box();
-            let (base_w, base_h) = page.base_dimensions();
-            let cm = upright_origin_cm(
-                f64::from(stamp.x),
-                f64::from(stamp.y),
-                f64::from(stamp.size),
-                cb.x0,
-                cb.y0,
-                f64::from(base_w),
-                f64::from(base_h),
-                page.rotation(),
-            );
-            let [r, g, b] = stamp.color;
+            let cm = page_stamp_cm(page, stamp.x, stamp.y, stamp.size);
             let (shown, stamp_font_id) = match embedded.as_mut() {
                 Some(e) => (e.encode(&stamp.text), e.font_id()),
                 None => (format!("({})", escape_pdf_literal(&stamp.text)), helv_id),
             };
-
-            let mut ops = format!(
-                "q\n{:.4} {:.4} {:.4} {:.4} {:.2} {:.2} cm\n",
-                cm[0], cm[1], cm[2], cm[3], cm[4], cm[5]
-            );
-            if stamp.rotation.abs() > 1e-3 {
-                let rad = f64::from(stamp.rotation).to_radians();
-                let (sin, cos) = rad.sin_cos();
-                let _ = writeln!(ops, "{cos:.4} {sin:.4} {:.4} {cos:.4} 0 0 cm", -sin);
-            }
-            if stamp.opacity < 0.999 {
-                let gs_id = builder.add(PdfObj::Dict(vec![
-                    (b"Type".to_vec(), PdfObj::name(b"ExtGState")),
-                    (b"ca".to_vec(), PdfObj::Real(f64::from(stamp.opacity))),
-                    (b"CA".to_vec(), PdfObj::Real(f64::from(stamp.opacity))),
-                ]));
+            let gs_name = if stamp.opacity < 0.999 {
+                let gs_id = add_opacity_ext_gstate(&mut builder, stamp.opacity);
                 add_page_ext_gstate(&mut builder, pid, b"QStampGS", gs_id);
-                ops.push_str("/QStampGS gs\n");
-            }
-            let _ = write!(
-                ops,
-                "{r:.3} {g:.3} {b:.3} rg\nBT\n/QStampHelv {:.2} Tf\n0 0 Td\n{shown} Tj\nET\nQ\n",
-                stamp.size
-            );
+                Some("QStampGS")
+            } else {
+                None
+            };
+            let ops = text_stamp_ops(stamp, &cm, &shown, "QStampHelv", gs_name);
             let stream_id = builder.add_flate_stream(Vec::new(), ops.as_bytes());
-            append_content_stream(&mut builder, pid, stream_id);
+            append_content_stream(&mut builder, pid, stream_id, q_balance(page));
             add_page_font(&mut builder, pid, b"QStampHelv", stamp_font_id);
         }
         page_ids.push(pid);
@@ -440,11 +390,7 @@ pub fn stamp_image(
     stamp: &ImageStamp,
     opts: SaveOptions,
 ) -> Result<Vec<u8>, EngineError> {
-    if !stamp.w.is_finite() || !stamp.h.is_finite() || stamp.w <= 0.0 || stamp.h <= 0.0 {
-        return Err(EngineError::InvalidArgument(
-            "image stamp w and h must be finite and > 0".to_string(),
-        ));
-    }
+    validate_image_size(stamp.w, stamp.h)?;
     let pdf = doc.pdf();
     let pages = pdf.pages();
     if page_index >= pages.len() {
@@ -463,24 +409,10 @@ pub fn stamp_image(
     for (idx, page) in pages.iter().enumerate() {
         let pid = graft_page(&mut builder, pdf.xref(), page, &mut id_map);
         if idx == page_index {
-            let cb = page.intersected_crop_box();
-            let (base_w, base_h) = page.base_dimensions();
-            let cm = upright_origin_cm(
-                f64::from(stamp.x),
-                f64::from(stamp.y),
-                f64::from(stamp.h),
-                cb.x0,
-                cb.y0,
-                f64::from(base_w),
-                f64::from(base_h),
-                page.rotation(),
-            );
-            let ops = format!(
-                "q\n{:.4} {:.4} {:.4} {:.4} {:.2} {:.2} cm\n{:.2} 0 0 {:.2} 0 0 cm\n/QStampImg Do\nQ\n",
-                cm[0], cm[1], cm[2], cm[3], cm[4], cm[5], stamp.w, stamp.h
-            );
+            let cm = page_stamp_cm(page, stamp.x, stamp.y, stamp.h);
+            let ops = image_stamp_ops(stamp.w, stamp.h, &cm, "QStampImg");
             let stream_id = builder.add_flate_stream(Vec::new(), ops.as_bytes());
-            append_content_stream(&mut builder, pid, stream_id);
+            append_content_stream(&mut builder, pid, stream_id, q_balance(page));
             add_page_xobjects(
                 &mut builder,
                 pid,
@@ -501,6 +433,110 @@ pub fn stamp_image(
         None,
         opts,
     )
+}
+
+/// Shared stamp validation, used by `stamp_text` and `draw`.
+pub(crate) fn validate_text_stamp(stamp: &TextStamp) -> Result<(), EngineError> {
+    if !stamp.size.is_finite() || stamp.size <= 0.0 {
+        return Err(EngineError::InvalidArgument(
+            "stamp text size must be finite and > 0".to_string(),
+        ));
+    }
+    if !stamp.opacity.is_finite() || !(0.0..=1.0).contains(&stamp.opacity) {
+        return Err(EngineError::InvalidArgument(
+            "stamp text opacity must be finite and in 0..=1".to_string(),
+        ));
+    }
+    if !stamp.rotation.is_finite() {
+        return Err(EngineError::InvalidArgument(
+            "stamp text rotation must be finite".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_image_size(w: f32, h: f32) -> Result<(), EngineError> {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return Err(EngineError::InvalidArgument(
+            "image stamp w and h must be finite and > 0".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The unrotated-user-space matrix for a stamp whose upright anchor is `(x, y)` and whose local
+/// frame is `h` points tall (see [`upright_origin_cm`]).
+pub(crate) fn page_stamp_cm(
+    page: &hayro::hayro_syntax::page::Page<'_>,
+    x: f32,
+    y: f32,
+    h: f32,
+) -> [f64; 6] {
+    let cb = page.intersected_crop_box();
+    let (base_w, base_h) = page.base_dimensions();
+    upright_origin_cm(
+        f64::from(x),
+        f64::from(y),
+        f64::from(h),
+        cb.x0,
+        cb.y0,
+        f64::from(base_w),
+        f64::from(base_h),
+        page.rotation(),
+    )
+}
+
+/// The `q ... Q` block that draws one text stamp. `shown` is the already encoded string operand.
+pub(crate) fn text_stamp_ops(
+    stamp: &TextStamp,
+    cm: &[f64; 6],
+    shown: &str,
+    font_name: &str,
+    gs_name: Option<&str>,
+) -> String {
+    let [r, g, b] = stamp.color;
+    let mut ops = format!(
+        "q\n{:.4} {:.4} {:.4} {:.4} {:.2} {:.2} cm\n",
+        cm[0], cm[1], cm[2], cm[3], cm[4], cm[5]
+    );
+    if stamp.rotation.abs() > 1e-3 {
+        let rad = f64::from(stamp.rotation).to_radians();
+        let (sin, cos) = rad.sin_cos();
+        let _ = writeln!(ops, "{cos:.4} {sin:.4} {:.4} {cos:.4} 0 0 cm", -sin);
+    }
+    if let Some(gs) = gs_name {
+        let _ = writeln!(ops, "/{gs} gs");
+    }
+    let _ = write!(
+        ops,
+        "{r:.3} {g:.3} {b:.3} rg\nBT\n/{font_name} {:.2} Tf\n0 0 Td\n{shown} Tj\nET\nQ\n",
+        stamp.size
+    );
+    ops
+}
+
+/// The `q ... Q` block that draws one image XObject scaled to `w` x `h`.
+pub(crate) fn image_stamp_ops(w: f32, h: f32, cm: &[f64; 6], name: &str) -> String {
+    format!(
+        "q\n{:.4} {:.4} {:.4} {:.4} {:.2} {:.2} cm\n{w:.2} 0 0 {h:.2} 0 0 cm\n/{name} Do\nQ\n",
+        cm[0], cm[1], cm[2], cm[3], cm[4], cm[5]
+    )
+}
+
+pub(crate) fn add_helvetica_font(builder: &mut PdfBuilder) -> u32 {
+    builder.add(PdfObj::Dict(vec![
+        (b"Type".to_vec(), PdfObj::name(b"Font")),
+        (b"Subtype".to_vec(), PdfObj::name(b"Type1")),
+        (b"BaseFont".to_vec(), PdfObj::name(b"Helvetica")),
+    ]))
+}
+
+fn add_opacity_ext_gstate(builder: &mut PdfBuilder, opacity: f32) -> u32 {
+    builder.add(PdfObj::Dict(vec![
+        (b"Type".to_vec(), PdfObj::name(b"ExtGState")),
+        (b"ca".to_vec(), PdfObj::Real(f64::from(opacity))),
+        (b"CA".to_vec(), PdfObj::Real(f64::from(opacity))),
+    ]))
 }
 
 /// Affine matrix `[a, b, c, d, e, f]` mapping a local upright coordinate frame whose origin is
@@ -555,7 +591,7 @@ fn add_page_ext_gstate(builder: &mut PdfBuilder, page_id: u32, name: &[u8], gs_i
     }
 }
 
-fn build_image_xobject(builder: &mut PdfBuilder, bytes: &[u8]) -> Result<u32, EngineError> {
+pub(crate) fn build_image_xobject(builder: &mut PdfBuilder, bytes: &[u8]) -> Result<u32, EngineError> {
     if bytes.starts_with(&[0xFF, 0xD8]) {
         // JPEG: parse SOF marker for dimensions and channels, embed raw DCTDecode stream.
         let (w, h, comps) = parse_jpeg_dimensions(bytes)

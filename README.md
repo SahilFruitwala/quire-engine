@@ -171,6 +171,32 @@ All return new PDF bytes (`Uint8Array`).
 - `stampText(page, { text, x, y, size = 12, color = [0,0,0], opacity = 1, rotation = 0, font? }, options?)`. Use `opacity` and `rotation` for watermarks.
 - `stampImage(page, { bytes, x, y, w, h }, options?)` places a JPEG or PNG.
 
+### Drawing marks in bulk
+
+`draw(items, options?)` bakes many items onto many pages into the page content and saves once, where `stampText` / `stampImage` each re-save the whole document for one item. Coordinates are upright page points with a top-left origin (Y grows downward), the same as the stamps, so rotated pages and crop boxes are handled for you. Items on a page are painted in array order (later on top); each touched page gets one content stream appended, with its original content isolated in `q ... Q` so leftover graphics state in the source cannot move the overlay.
+
+```js
+const out = doc.draw([
+  // arrow: a line plus a head
+  { page: 0, kind: "path", stroke: [0.8, 0, 0], width: 3, cap: "round", join: "round",
+    ops: [["M", 60, 200], ["L", 200, 120], ["M", 180, 118], ["L", 200, 120], ["L", 190, 138]] },
+  // yellow highlight: multiply keeps the text underneath readable
+  { page: 0, kind: "path", fill: [1, 1, 0], blend: "multiply", ops: [["rect", 72, 90, 220, 18]] },
+  { page: 1, kind: "text", text: "Approved", x: 72, y: 72, size: 18, color: [0, 0.5, 0] },
+  { page: 1, kind: "image", bytes: signaturePng, x: 72, y: 700, w: 120, h: 40 },
+]);
+```
+
+| Kind | Fields |
+| --- | --- |
+| `path` | `page`, `ops`, `stroke?: [r,g,b]`, `fill?: [r,g,b]`, `width = 1`, `cap = "butt"` (`"round"`, `"square"`), `join = "miter"` (`"round"`, `"bevel"`), `opacity = 1`, `blend = "normal"` (`"multiply"`), `fillRule = "nonzero"` (`"evenodd"`) |
+| `text` | `page` plus the `stampText` fields: `text`, `x`, `y`, `size`, `color`, `opacity`, `rotation`, `font` |
+| `image` | `page` plus the `stampImage` fields: `bytes`, `x`, `y`, `w`, `h` |
+
+Path `ops` are `["M", x, y]`, `["L", x, y]`, `["C", x1, y1, x2, y2, x, y]`, `["Z"]`, plus the shortcuts `["rect", x, y, w, h]` and `["ellipse", x, y, w, h]` (bounding box). The first op must be `"M"`, `"rect"` or `"ellipse"`. A path is stroked when `stroke` is set and `width > 0`, filled when `fill` is set, and needs at least one of the two. `opacity` applies to stroke and fill together. Colour components are `0..=1`. An image whose bytes appear several times (the same buffer or equal contents) is embedded once.
+
+Bad input throws `"invalid-argument"` (empty `items`, non-finite numbers, negative `width`, `opacity` outside `0..=1`, empty or malformed `ops`, a path with nothing to paint) or `"page-out-of-range"`. In Rust: `Document::draw(&[DrawItem], SaveOptions)`.
+
 ### Annotations
 
 `addAnnotation(page, annot, options?)` where `annot.kind` is one of:

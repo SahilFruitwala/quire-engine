@@ -510,6 +510,63 @@ export class EngineDocument {
   }
 
   /**
+   * Draw many items (vector paths, text, images) onto many pages and save once. Items on a page
+   * are painted in array order (later on top). See the `DrawItem` type for the item shapes.
+   * @param {import("./index.js").DrawItem[]} items
+   * @param {{ compress?: boolean }} [options]
+   */
+  draw(items, options) {
+    try {
+      if (!Array.isArray(items)) {
+        throw new QuireEngineError("invalid-argument", "draw items must be an array");
+      }
+      // Image and font bytes are not put in the JSON: they are concatenated into one blob and
+      // referenced by [offset, length], and a buffer used by several items is copied once.
+      const chunks = [];
+      const ranges = new Map();
+      let total = 0;
+      const place = (data) => {
+        const bytes = toBytes(data);
+        let range = ranges.get(bytes);
+        if (!range) {
+          range = [total, bytes.length];
+          ranges.set(bytes, range);
+          chunks.push(bytes);
+          total += bytes.length;
+        }
+        return range;
+      };
+      const wire = items.map((item) => {
+        if (item === null || typeof item !== "object") {
+          throw new QuireEngineError("invalid-argument", "each draw item must be an object");
+        }
+        if (item.kind === "image") {
+          const { bytes, ...rest } = item;
+          return { ...rest, blob: place(bytes) };
+        }
+        if (item.kind === "text" && item.font !== undefined && item.font !== null) {
+          const { font, ...rest } = item;
+          return { ...rest, fontBlob: place(font) };
+        }
+        return item;
+      });
+      // JSON.stringify turns NaN/Infinity into null; send them as strings so the engine rejects them.
+      const json = JSON.stringify(wire, (_key, value) =>
+        typeof value === "number" && !Number.isFinite(value) ? String(value) : value,
+      );
+      const blob = new Uint8Array(total);
+      let at = 0;
+      for (const chunk of chunks) {
+        blob.set(chunk, at);
+        at += chunk.length;
+      }
+      return this.#assertOpen().draw(json, blob, Boolean(options?.compress));
+    } catch (err) {
+      throw wrapWasmError(err);
+    }
+  }
+
+  /**
    * Truly redact rectangular regions on one or more pages: strips underlying text, blanks covered
    * image samples, removes intersecting vector paths, then paints opaque boxes.
    * @param {Array<{ page: number, rects: Array<[number, number, number, number]> }>} redactions

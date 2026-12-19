@@ -2,6 +2,7 @@ import type {
   AddAttachmentOptions,
   AnnotationInfo,
   AttachmentInfo,
+  DrawItem,
   EncryptOptions,
   FillFormOptions,
   FormField,
@@ -67,6 +68,7 @@ export interface WorkerDocumentHandle {
   deleteAnnotation(page: number, annotIndex: number, options?: SaveOptions): Promise<Uint8Array>;
   stampText(page: number, stamp: TextStamp, options?: SaveOptions): Promise<Uint8Array>;
   stampImage(page: number, stamp: ImageStamp, options?: SaveOptions): Promise<Uint8Array>;
+  draw(items: DrawItem[], options?: SaveOptions): Promise<Uint8Array>;
   redact(redactions: PageRedaction[], options?: RedactOptions): Promise<Uint8Array>;
   pageLabels(): Promise<Array<{ page: number; style: PageLabelStyle; prefix: string | null; start: number }>>;
   pageLabel(page: number): Promise<string>;

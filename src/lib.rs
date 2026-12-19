@@ -5,6 +5,7 @@
 pub mod annots;
 pub mod attachments;
 mod doc_cache;
+pub mod draw;
 pub mod encrypt;
 pub mod fonts;
 pub mod forms;
@@ -41,6 +42,7 @@ use crate::doc_cache::PdfCell;
 
 pub use annots::{AnnotationInfo, ImageStamp, NewAnnotation, TextStamp};
 pub use attachments::AttachmentInfo;
+pub use draw::{BlendMode, DrawItem, FillRule, LineCap, LineJoin, PathItem, PathOp};
 pub use encrypt::{EncryptOptions, Permissions};
 pub use forms::FormField;
 pub use images::ImageOptions;
@@ -575,6 +577,12 @@ impl Document {
         opts: SaveOptions,
     ) -> Result<Vec<u8>, EngineError> {
         annots::stamp_text(self, page_index, stamp, font, opts)
+    }
+
+    /// Draw many paths, text runs and images onto many pages and save once. Items on a page are
+    /// painted in array order; see [`draw`](crate::draw).
+    pub fn draw(&self, items: &[DrawItem], opts: SaveOptions) -> Result<Vec<u8>, EngineError> {
+        draw::draw(self, items, opts)
     }
 
     /// Embed a JPEG or PNG image onto a 0-based page.
